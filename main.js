@@ -901,8 +901,8 @@ function splitBody(car) {
 }
 
 // Physical paint whose colour, roughness, metalness and clearcoat come from a GLSL livery(col, rough, metal, coat)
-// function of the body-space position vLp and normal vLn. Uniforms: numbers become floats, THREE.Colors vec3s.
-// `zone` adds the per-vertex vZone attribute.
+// function of the body-space position vLp and normal vLn; the livery may also write lvEmit (emissive radiance) or
+// discard. Uniforms: numbers become floats, THREE.Colors vec3s. `zone` adds the per-vertex vZone attribute.
 function proceduralPaint(glsl, uniforms, { zone = false, side = THREE.FrontSide } = {}) {
   const m = new THREE.MeshPhysicalMaterial({ color: 0xffffff, roughness: 0.3, clearcoat: 1, clearcoatRoughness: 0.05, side });
   const decl = Object.entries(uniforms).map(([k, v]) => `uniform ${v.isColor ? 'vec3' : 'float'} ${k};`).join('\n');
@@ -913,10 +913,11 @@ function proceduralPaint(glsl, uniforms, { zone = false, side = THREE.FrontSide 
       .replace('#include <common>', `#include <common>\n${zone ? 'attribute float zone;' : ''}\n${vary}`)
       .replace('#include <begin_vertex>', `#include <begin_vertex>\nvLp = position; vLn = normal;${zone ? ' vZone = zone;' : ''}`);
     sh.fragmentShader = sh.fragmentShader
-      .replace('#include <common>', `#include <common>\n${decl}\n${vary}\n${glsl}`)
+      .replace('#include <common>', `#include <common>\n${decl}\n${vary}\nvec3 lvEmit;\n${glsl}`)
       .replace('vec4 diffuseColor = vec4( diffuse, opacity );',
-        'vec3 lvCol; float lvRough, lvMetal, lvCoat;\nlivery(lvCol, lvRough, lvMetal, lvCoat);\nvec4 diffuseColor = vec4( lvCol, opacity );')
+        'vec3 lvCol; float lvRough, lvMetal, lvCoat;\nlvEmit = vec3(0.0);\nlivery(lvCol, lvRough, lvMetal, lvCoat);\nvec4 diffuseColor = vec4( lvCol, opacity );')
       .replace('#include <roughnessmap_fragment>', '#include <roughnessmap_fragment>\nroughnessFactor = lvRough;')
+      .replace('#include <emissivemap_fragment>', '#include <emissivemap_fragment>\ntotalEmissiveRadiance += lvEmit;')
       .replace('#include <metalnessmap_fragment>', '#include <metalnessmap_fragment>\nmetalnessFactor = lvMetal;')
       .replace('#include <lights_physical_fragment>', '#include <lights_physical_fragment>\n#ifdef USE_CLEARCOAT\nmaterial.clearcoat *= lvCoat;\n#endif');
   };
@@ -1176,11 +1177,15 @@ function createOpenWheelCar(number, tcamColor) {
   return splitBody(car);
 }
 
-/* ---------- 7b. LMDh Endurance Hypercar (shape and livery after the 2023 Porsche 963) ---------- */
-// Real dimensions: 5.10 m long, 2.00 m wide, 3.148 m wheelbase, ~1.06 m tall, 18" rims on 0.71 m tyres.
-// The skin is one lofted surface: a height field over the car's plan (nose, fender crowns, canopy and engine
-// cover blended with a smooth max), rolled over at the edges into flanks that hug the wheel arches.
-// The livery is painted per pixel from the body-space position, so pin-stripes and edges stay sharp.
+/* ---------- 7b. LMDh Endurance Hypercar (Porsche 963, traced from calibrated reference photos) ---------- */
+// Official data: 5.100 m long, 2.000 m wide, 1.060 m tall above the reference plane (~1.11 m above the road),
+// 3.148 m wheelbase, Michelin 29/71-18 front and 34/71-18 rear (0.71 m tyres).
+// The profiles below were traced from side, front and three-quarter photos, scaled on the wheelbase and the tyres
+// and corrected for the camera's tilt: 1.09 m front overhang, tail 0.73 m and wing endplates 0.86 m behind the
+// rear axle, cowl 0.65 m, front fender crests 0.78 m, rear fender crests 0.83 m, roof 1.11 m, fin 1.115 m.
+// The skin is one lofted surface: a height field over the car's plan (bonnet, fender pods, canopy and engine
+// cover blended with a smooth max), rolled over at the edges into flanks that hug the arches and carry the deep
+// side channel behind the front wheels. Livery, vents and glass are masked per pixel from the body-space position.
 
 // Monotone cubic through [z, value] knots (never overshoots between knots), flat beyond the ends
 function spline(knots) {
@@ -1206,54 +1211,74 @@ function spline(knots) {
 }
 
 const HC_BODY = (() => {
-  const ZF = 2.6, ZR = -2.48, WB = 1.574, R = 0.355, RA = 0.43;   // nose, tail, half wheelbase, tyre & arch radius
+  const ZF = 2.66, ZR = -2.30, WB = 1.574, R = 0.355;     // nose, tail, half wheelbase, tyre radius
+  const ARCHES = [[WB, 0.388], [-WB, 0.38]];             // axle z, arch radius about the axle
   const smax = (a, b, k) => { const q = Math.max(k - Math.abs(a - b), 0) / k; return Math.max(a, b) + q * q * k / 4; };
   const se = (t, p) => (t = Math.abs(t)) >= 1 ? 0 : Math.pow(1 - Math.pow(t, p), 1 / p);   // superellipse section
 
-  // plan view: full width over the fenders, pinched at the doors, rounded nose corners
-  const halfW = z => 1.0
-    - 0.07 * smoothstep(1.1, 0.6, z) * smoothstep(-1.2, -0.65, z)
-    - 0.13 * smoothstep(2.2, ZF, z) ** 2
-    - 0.05 * smoothstep(-2.1, ZR, z);
-  // crest heights along the car
-  const deck    = spline([[ZF, 0.3], [2.3, 0.37], [1.8, 0.45], [1.25, 0.54], [0.6, 0.6], [-0.6, 0.63], [-1.6, 0.61], [ZR, 0.6]]);
-  const fFender = spline([[ZF, 0.42], [2.35, 0.6], [1.95, 0.79], [1.55, 0.86], [1.15, 0.84], [0.75, 0.74], [0.3, 0.6], [-0.2, 0.5], [-0.7, 0.3]]);
-  const rFender = spline([[1.0, 0.3], [0.5, 0.5], [0.0, 0.62], [-0.6, 0.78], [-1.2, 0.87], [-1.8, 0.88], [-2.25, 0.83], [ZR, 0.76]]);
-  const cover   = spline([[-0.2, 0.92], [-0.9, 0.86], [-1.6, 0.77], [-2.1, 0.7], [ZR, 0.63]]);
-  const roof    = spline([[1.18, 0.5], [1.0, 0.74], [0.75, 0.9], [0.45, 0.99], [0.15, 1.03], [-0.2, 1.03], [-0.55, 0.98], [-1.0, 0.87], [-1.5, 0.74]]);
-  const roofW   = spline([[1.18, 0.46], [0.75, 0.52], [0.0, 0.5], [-0.6, 0.4], [-1.5, 0.22]]);
+  // plan view: 2.0 m over both fender pairs, nose corners rounded back, waisted where the side channel starts
+  const halfW = z => 0.99
+    - 0.13 * smoothstep(2.2, ZF, z) ** 1.6
+    - 0.07 * smoothstep(0.5, 0.36, z) * smoothstep(-1.1, -0.6, z)
+    - 0.03 * smoothstep(-2.0, ZR, z);
+  const sweep = (x, z) => 0.11 * x * x * smoothstep(ZF - 0.55, ZF, z);   // the nose face curves back to its corners
+
+  // crest heights along the car (traced side profile)
+  const deck   = spline([[ZF, 0.44], [2.5, 0.455], [2.3, 0.47], [2.0, 0.515], [1.7, 0.57], [1.42, 0.622], [1.1, 0.636], [0.5, 0.638], [-0.5, 0.632], [-1.3, 0.63], [-2.0, 0.625], [ZR, 0.61]]);
+  const fCrest = spline([[ZF, 0.42], [2.58, 0.44], [2.5, 0.455], [2.42, 0.48], [2.35, 0.505], [2.27, 0.535], [2.2, 0.565], [2.13, 0.60], [1.98, 0.675], [1.83, 0.73], [1.68, 0.765], [1.53, 0.782], [1.38, 0.778], [1.25, 0.762], [1.1, 0.73], [0.92, 0.67], [0.72, 0.61], [0.5, 0.57]]);
+  const fX     = spline([[ZF, 0.64], [2.35, 0.74], [2.0, 0.80], [1.2, 0.815], [0.6, 0.80]]);   // fender-pod crest line
+  const fHalf  = spline([[ZF, 0.25], [2.2, 0.29], [1.5, 0.30], [0.7, 0.28]]);
+  const rCrest = spline([[0.35, 0.60], [-0.4, 0.70], [-0.8, 0.77], [-1.16, 0.81], [-1.5, 0.828], [-1.75, 0.822], [-1.95, 0.80], [-2.15, 0.765], [ZR, 0.72]]);
+  const cover  = spline([[0.05, 1.03], [-0.3, 0.985], [-0.6, 0.925], [-0.9, 0.86], [-1.2, 0.80], [-1.6, 0.735], [-2.0, 0.68], [ZR, 0.645]]);
+  const coverW = spline([[0.05, 0.40], [-1.0, 0.36], [-2.0, 0.31], [ZR, 0.29]]);
+  const roof   = spline([[1.45, 0.62], [1.3, 0.725], [1.15, 0.835], [1.0, 0.935], [0.88, 1.0], [0.72, 1.05], [0.52, 1.09], [0.32, 1.108], [0.12, 1.105], [-0.08, 1.082], [-0.28, 1.04], [-0.48, 0.98], [-0.7, 0.915], [-0.95, 0.85]]);
+  const roofW  = spline([[1.45, 0.50], [1.2, 0.535], [0.9, 0.55], [0.5, 0.548], [0.1, 0.52], [-0.3, 0.45], [-0.6, 0.37], [-0.95, 0.27]]);
+  // where the top rolls over into the flank, and the side channel carved into the flank
+  const loBase  = spline([[ZF, 0.36], [2.3, 0.40], [2.0, 0.44], [1.15, 0.56], [-1.0, 0.56], [-2.0, 0.52], [ZR, 0.5]]);
+  const chDepth = z => 0.25 * smoothstep(0.47, 0.39, z) * smoothstep(-1.15, -0.3, z);
+  const chY     = z => 0.40 + 0.07 * smoothstep(0.3, -1.0, z);
+  const chHalf  = z => 0.15 - 0.06 * smoothstep(0.2, -1.0, z);
 
   // Crest height at (x, z) and how far the canopy stands above the rest (> 0 on the canopy)
   function crown(x, z) {
     const ax = Math.abs(x);
-    let h = deck(z);
-    h = smax(h, 0.3 + (fFender(z) - 0.3) * se((ax - 0.81) / 0.27, 3), 0.08);
-    h = smax(h, 0.3 + (rFender(z) - 0.3) * se((ax - 0.78) / 0.33, 3.5), 0.08);
-    if (z < 0) h = smax(h, 0.3 + (cover(z) - 0.3) * se(ax / 0.34, 2.2), 0.06);
-    const c = z < 1.25 && z > -1.5 ? 0.3 + (roof(z) - 0.3) * se(ax / roofW(z), 2.3) : 0;
+    let h = deck(z) - 0.035 * Math.min(1, ax / 0.6) ** 2 * smoothstep(1.2, 1.7, z);   // gently domed bonnet
+    if (z > 0.45) h = smax(h, 0.3 + (fCrest(z) - 0.3) * se((ax - fX(z)) / fHalf(z), 3.4), 0.07);
+    if (z < 0.4) h = smax(h, 0.3 + (rCrest(z) - 0.3) * se((ax - 0.79) / 0.3, 3.4), 0.07);
+    if (z < 0.08) h = smax(h, 0.3 + (cover(z) - 0.3) * se(ax / coverW(z), 2.2), 0.06);
+    const c = z < 1.45 && z > -0.95 ? 0.3 + (roof(z) - 0.3) * se(ax / roofW(z), 2.3) : 0;
     return [smax(h, c, 0.05), c - h];
   }
   // top of the wheel-arch opening at z (-1 away from the wheels)
   const archTop = z => {
-    for (const zc of [WB, -WB]) { const dz = z - zc; if (Math.abs(dz) < RA) return R + Math.sqrt(RA * RA - dz * dz); }
+    for (const [zc, r] of ARCHES) { const dz = z - zc; if (Math.abs(dz) < r) return R + Math.sqrt(r * r - dz * dz); }
     return -1;
   };
-  // the nose rolls under into the splitter
-  // crest above the shoulder rolls over into the flank; a crest lower than the shoulder (bonnet between the fenders) stays put
+  // crest above the shoulder rolls over into the flank; a crest lower than the shoulder stays put
   const shoulder = (y, lo, t) => y > lo ? lo + (y - lo) * se(t, 4) : y;
-  const noseRoll = (y, z) => z > ZF - 0.2 ? 0.1 + (y - 0.1) * Math.sqrt(1 - 0.5 * ((z - ZF + 0.2) / 0.2) ** 2) : y;
-
-  // Cross-section at z as [x, y, canopyLift]: left flank bottom -> over the top -> right flank bottom
-  const NU = 76, NW = 6;
-  function section(z) {
+  // the nose face meets the bonnet over an 8 cm radius
+  const noseRoll = (y, z) => {
+    const u = (z - ZF + 0.08) / 0.08;
+    return u > 0 ? y - 0.08 * (1 - Math.sqrt(Math.max(0, 1 - u * u))) * Math.min(1, Math.max(0, (y - 0.16) / 0.16)) : y;
+  };
+  const edges = z => {
     const hw = halfW(z), arch = archTop(z);
-    const edge = crown(hw, z)[0];
-    const lo = Math.min(Math.max(0.34, arch + 0.025), edge - 0.015);   // where the shoulder turns into the flank
-    let bot = arch > 0 ? arch : z < -WB - RA ? 0.25 : 0.1;
-    bot = Math.min(bot, lo - 0.005);
-    const under = 0.03 + 0.12 * smoothstep(1.15, 0.7, z) * smoothstep(-1.15, -0.7, z);   // flank tucks in at the doors
+    const lo = Math.min(Math.max(loBase(z), arch + 0.012), crown(hw, z)[0] - 0.004);
+    const bot = Math.min(arch > 0 ? arch : z < -WB ? 0.24 : 0.12, lo - 0.003);
+    return { hw, lo, bot };
+  };
+
+  // Cross-section at z as [x, y, canopyLift, z']: left flank bottom -> over the top -> right flank bottom
+  const NU = 96, NW = 16;
+  function section(z) {
+    const { hw, lo, bot } = edges(z), ch = chDepth(z), cy = chY(z);
     const pts = [];
-    const wall = sx => { for (let k = 1; k <= NW; k++) { const s = k / NW; pts.push([sx * (hw - under * s * s), lo + (bot - lo) * s, -1]); } };
+    const wall = sx => {
+      for (let k = 1; k <= NW; k++) {
+        const s = k / NW, y = lo + (bot - lo) * s;
+        pts.push([sx * (hw - 0.025 * s * s - ch * se((y - cy) / chHalf(z), 2.2)), y, -1]);
+      }
+    };
     wall(-1); pts.reverse();
     for (let j = 0; j <= NU; j++) {
       const u = -1 + 2 * j / NU, x = hw * (0.35 * u + 0.65 * Math.sin(u * Math.PI / 2));
@@ -1261,37 +1286,35 @@ const HC_BODY = (() => {
       pts.push([x, shoulder(y, lo, x / hw), lift]);
     }
     wall(1);
-    for (const p of pts) p[1] = noseRoll(p[1], z);
-    return pts;
+    return pts.map(([x, y, l]) => [x, noseRoll(y, z), l, z - sweep(x, z)]);
   }
 
-  // body-space height of the skin's top at (x, z) — used to seat lights, mirrors and the roof scoop
+  // body-space height of the skin's top at (x, z) — used to seat mirrors, the roof scoop and the cabin
   function surfaceY(x, z) {
-    const hw = halfW(z), [y] = crown(x, z), arch = archTop(z);
-    const lo = Math.min(Math.max(0.34, arch + 0.025), crown(hw, z)[0] - 0.015);
-    return noseRoll(shoulder(y, lo, x / hw), z);
-  }
-  function surfaceNormal(x, z) {
-    const e = 0.004;
-    return new THREE.Vector3(surfaceY(x - e, z) - surfaceY(x + e, z), 2 * e, surfaceY(x, z - e) - surfaceY(x, z + e)).normalize();
+    const { hw, lo } = edges(z);
+    return noseRoll(shoulder(crown(x, z)[0], lo, x / hw), z);
   }
 
   let geo = null;
   function skin() {
     if (geo) return geo;
-    // stations every 2 cm, plus a pair hugging each arch edge so the openings get crisp vertical sides
+    // stations every 2 cm, a pair hugging each arch edge so the openings get crisp sides, more on the nose radius
     const zs = [];
     for (let z = ZR; z < ZF; z += 0.02) zs.push(z);
-    zs.push(ZF);
-    for (const zc of [WB, -WB]) for (const s of [-1, 1]) zs.push(zc + s * (RA - 0.0015), zc + s * (RA + 0.0015));
+    zs.push(ZF, ZF - 0.004, ZF - 0.01, ZF - 0.03, ZF - 0.05, ZF - 0.07);
+    for (const [zc, r] of ARCHES) for (const s of [-1, 1]) zs.push(zc + s * (r - 0.0015), zc + s * (r + 0.0015));
     zs.sort((a, b) => a - b);
-    const P = 2 * NW + NU + 1, pos = [], lift = [], idx = [];
+    const P = 2 * NW + NU + 1, pos = [], lift = [], idx = [], glassIdx = [];
     const rings = zs.map(z => section(z));
-    rings.forEach((ring, i) => ring.forEach(([x, y, l]) => { pos.push(x, y, zs[i]); lift.push(l); }));
+    rings.forEach(ring => ring.forEach(([x, y, l, z]) => { pos.push(x, y, z); lift.push(l); }));
+    // triangles that can hold glass: the canopy, and the nose corners where the headlight lenses sit
+    const glassy = k => (lift[k] > -0.03 && pos[3 * k + 2] > -0.5) ||
+      (pos[3 * k + 2] > 2.2 && Math.abs(pos[3 * k]) > 0.42 && pos[3 * k + 1] > 0.24 && pos[3 * k + 1] < 0.5);
     for (let i = 0; i < zs.length - 1; i++) {
       for (let j = 0; j < P - 1; j++) {
         const a = i * P + j, b = a + P;
         idx.push(a, b, a + 1, a + 1, b, b + 1);
+        if ([a, b, a + 1, b + 1].some(glassy)) glassIdx.push(a, b, a + 1, a + 1, b, b + 1);
       }
     }
     const g = new THREE.BufferGeometry();
@@ -1299,11 +1322,15 @@ const HC_BODY = (() => {
     g.setAttribute('zone', new THREE.Float32BufferAttribute(lift, 1));
     g.setIndex(idx);
     g.computeVertexNormals();
+    const glass = new THREE.BufferGeometry();
+    for (const k of ['position', 'normal', 'zone']) glass.setAttribute(k, g.attributes[k]);
+    glass.setIndex(glassIdx);
     // flat caps on the nose and tail sections
-    const caps = [[rings[rings.length - 1], ZF, 1], [rings[0], ZR, -1]].map(([ring, z, dir]) => {
+    const caps = [rings[rings.length - 1], rings[0]].map((ring, i) => {
+      const dir = i === 0 ? 1 : -1;
       const tris = THREE.ShapeUtils.triangulateShape(ring.map(([x, y]) => new THREE.Vector2(x, y)), []);
       const cg = new THREE.BufferGeometry();
-      cg.setAttribute('position', new THREE.Float32BufferAttribute(ring.flatMap(([x, y]) => [x, y, z]), 3));
+      cg.setAttribute('position', new THREE.Float32BufferAttribute(ring.flatMap(([x, y, , z]) => [x, y, z]), 3));
       cg.setAttribute('zone', new THREE.Float32BufferAttribute(ring.map(() => -1), 1));
       cg.setIndex(tris.flatMap(t => {
         const [a, b, c] = t, ab = [ring[b][0] - ring[a][0], ring[b][1] - ring[a][1]], ac = [ring[c][0] - ring[a][0], ring[c][1] - ring[a][1]];
@@ -1312,50 +1339,151 @@ const HC_BODY = (() => {
       cg.computeVertexNormals();
       return cg;
     });
-    geo = { body: g, caps };
+    geo = { body: g, glass, caps };
     return geo;
   }
 
-  return { ZF, ZR, WB, R, RA, halfW, surfaceY, surfaceNormal, skin };
+  return { ZF, ZR, WB, R, ARCHES, surfaceY, skin };
 })();
 
-// Body paint: white front, accent tail sweeping forward up the flank, accent fender crowns and nose pin-stripes,
-// black lower body, wheel-exit vent, swoosh, canopy and tinted glass. Roughness / clearcoat change with the paint.
-const HC_LIVERY_GLSL = /* glsl */`
+// Body-space masks shared by the paint, the glass and the shadow caster
+const HC_MASK_GLSL = /* glsl */`
+  // headlight: a teardrop wrapping round each nose corner; returns (inside, t along the lamp, v across it)
+  vec3 hcHead(vec3 p, vec3 n) {
+    float ax = abs(p.x);
+    float u = ax + max(0.0, ${HC_BODY.ZF.toFixed(3)} - 0.11 * ax * ax - p.z);   // round the corner: front face, then the flank
+    float t = (u - 0.44) / 0.7;
+    if (t <= 0.0 || t >= 1.0 || p.z < 2.2 || n.y > 0.55) return vec3(0.0);
+    float hh = 0.062 * pow(sin(3.14159 * pow(t, 0.75)), 0.4);
+    float v = (p.y - 0.275 - 0.04 * t) / max(hh, 1e-3);
+    return vec3(step(abs(v), 1.0), t, v);
+  }
+  // windscreen and side windows (1), headlight lenses (2), anything else (0)
+  float hcGlass(vec3 p, vec3 n, float zone) {
+    float ax = abs(p.x);
+    if (zone > 0.006) {
+      if (p.z > 1.07 && ax < 0.36 + 0.26 * (p.z - 1.0)) return 1.0;                       // windscreen, inside the A-pillars
+      vec2 w = vec2((p.z - 0.445) / 0.285, (p.y - 0.832) / 0.112);                        // side window
+      if (ax > 0.2 && pow(abs(w.x), 4.0) + pow(abs(w.y), 4.0) < 1.0) return 1.0;
+    }
+    return hcHead(p, n).x > 0.0 ? 2.0 : 0.0;
+  }
+  // black ceramic frit round the clear glass
+  float hcFrit(vec3 p, float zone) {
+    float ax = abs(p.x);
+    if (p.z > 1.06) {
+      float f = 1.0 - smoothstep(0.0, 0.028, 0.36 + 0.26 * (p.z - 1.0) - ax);
+      f = max(f, 1.0 - smoothstep(0.0, 0.035, p.z - 1.07));
+      return max(f, 1.0 - smoothstep(0.006, 0.035, zone));
+    }
+    vec2 w = vec2((p.z - 0.445) / 0.285, (p.y - 0.832) / 0.112);
+    return smoothstep(0.72, 0.9, pow(abs(w.x), 4.0) + pow(abs(w.y), 4.0));
+  }
+  // vent on top of each front fender, over the back of the tyre: 1 open, 2 trim, 3 louvre
+  float hcVent(vec3 p, vec3 n) {
+    float ax = abs(p.x);
+    if (n.y < 0.35 || p.z < 1.05 || p.z > 1.68) return 0.0;
+    vec2 q = vec2((p.z - 1.30) / 0.15, (ax - 0.758) / 0.1);
+    if (pow(abs(q.x), 4.0) + pow(abs(q.y), 4.0) < 1.0) return 1.0;
+    vec2 l = vec2((p.z - 1.555) / 0.06, (ax - 0.745) / 0.08);
+    if (max(abs(l.x), abs(l.y)) < 1.0 && fract(p.z * 62.0) < 0.45) return 3.0;
+    vec2 r = vec2((p.z - 1.39) / 0.27, (ax - 0.752) / 0.135);
+    return pow(abs(r.x), 4.0) + pow(abs(r.y), 4.0) < 1.0 ? 2.0 : 0.0;
+  }`;
+
+// Body paint (Penske-style): white nose and fender pods with an accent pin-striped bonnet panel, accent tail sweeping
+// forward up the flank with a white swoosh, accent roof, black lower body, side channel, glass surround and tail.
+// The inside of the shell reads as bare carbon through the glass and the vents.
+const HC_LIVERY_GLSL = HC_MASK_GLSL + /* glsl */`
   void livery(out vec3 col, out float rough, out float metal, out float coat) {
     vec3 p = vLp, n = normalize(vLn);
     float ax = abs(p.x);
-    col = vec3(0.84, 0.85, 0.86); rough = 0.26; metal = 0.0; coat = 1.0;
+    float vent = hcVent(p, n);
+    if (hcGlass(p, n, vZone) == 1.0 || vent == 1.0) discard;
+    if (!gl_FrontFacing) { col = vec3(0.022); rough = 0.75; metal = 0.1; coat = 0.0; return; }
+    col = vec3(0.86, 0.87, 0.88); rough = 0.24; metal = 0.0; coat = 1.0;
 
-    float zb = mix(-0.85, 0.12, smoothstep(0.3, 0.92, p.y));                     // white -> accent boundary
+    float zb = mix(0.4, 1.05, smoothstep(0.3, 0.74, p.y));                         // white -> accent split
     float acc = step(p.z, zb);
-    acc = max(acc, step(0.6, ax) * step(ax, 0.93) * step(1.02, p.z) * step(p.z, 2.12) * step(0.6, n.y) * step(0.77, p.y));
-    float pin = step(0.06, ax) * step(ax, 0.44) * step(1.45 + 1.1 * ax, p.z) * step(0.6, n.y) * step(p.y, 0.6) * step(0.42, fract(ax * 13.0 + 0.2));
-    acc = max(acc, pin);
+    float sw = 0.34 + 0.4 * smoothstep(0.2, -1.7, p.z);                             // white swoosh
+    acc *= 1.0 - step(0.8, ax) * step(abs(p.y - sw), 0.028) * step(p.z, 0.3) * step(-2.0, p.z);
+    float bw = 0.17 + 0.23 * smoothstep(1.45, 2.55, p.z);                           // pin-striped bonnet panel
+    if (p.z > 1.45 && p.z < 2.6 && ax < bw && n.y > 0.55) acc = step(0.16, fract(p.x / bw * 5.5 + 0.08));
+    if (vent == 2.0) acc = 1.0;
     col = mix(col, uAccent, acc);
 
-    float blk = 0.0;
-    float door = smoothstep(-1.35, -0.85, p.z) * (1.0 - smoothstep(0.45, 1.05, p.z));
-    blk = max(blk, 1.0 - step(0.27 + 0.1 * door, p.y));                            // lower body
-    float swoosh = 0.45 + 0.27 * smoothstep(-2.3, -0.3, -p.z);
-    blk = max(blk, step(0.8, ax) * step(abs(p.y - swoosh), 0.022) * step(p.z, zb - 0.06));
-    vec2 v = vec2((p.z - 1.02) / 0.13, (p.y - 0.47) / 0.21);                        // front-wheel exit gap
-    blk = max(blk, step(0.84, ax) * step(pow(abs(v.x), 4.0) + pow(abs(v.y), 4.0), 1.0));
-    blk = max(blk, step(0.35, n.z) * (1.0 - step(0.25, p.y)) * step(1.9, p.z));     // nose intake
-    blk = max(blk, step(n.z, -0.55));                                              // tail
-    if (blk > 0.5) { col = vec3(0.012); rough = 0.55; coat = 0.25; }
+    float blk = 1.0 - step(0.215, p.y);                                              // lower body
+    blk = max(blk, step(-1.1, p.z) * step(p.z, 0.47) * step(0.6, ax) * step(abs(p.y - 0.4 - 0.07 * smoothstep(0.3, -1.0, p.z)), 0.17 - 0.06 * smoothstep(0.2, -1.0, p.z)));   // side channel
+    blk = max(blk, step(0.4, n.z) * (1.0 - step(0.225, p.y)) * step(2.3, p.z));      // nose intake
+    blk = max(blk, step(n.z, -0.55));                                                // tail
+    if (vent == 3.0) blk = 1.0;                                                      // louvres
+    if (vZone > 0.004 && p.z > -0.75) {                                              // canopy
+      col = mix(vec3(0.86, 0.87, 0.88), uAccent, step(0.1, fract(ax * 15.0)));       // accent roof, white pin-lines
+      float tz = (p.z - 0.3) / 0.72;
+      bool surround = ax > 0.2 && abs(p.y - 0.82 - 0.02 * tz) < 0.14 * sqrt(max(0.0, 1.0 - tz * tz));
+      if (surround || p.z > 0.9) blk = 1.0;                                          // glass surround, visor band, A-pillars
+    }
+    if (blk > 0.5) { col = vec3(0.012); rough = 0.4; coat = 0.6; }
 
-    if (vZone > -0.004 && p.z > -0.75) {                                            // canopy
-      col = vec3(0.014); rough = 0.4; coat = 0.6;
-      bool screen = p.z > 0.16 && ax < 0.42;
-      bool side = ax > 0.24 && p.z > -0.32 && p.z < 0.62 && p.y > 0.74 && p.y < 0.93;
-      if (screen || side) { col = vec3(0.012, 0.016, 0.022); rough = 0.03; metal = 0.25; coat = 1.0; }
-      if (ax < 0.15 && p.z < 0.1 && p.z > -0.5) { col = uAccent; rough = 0.26; coat = 1.0; }   // around the roof scoop
+    vec3 hd = hcHead(p, n);                                                             // headlight housings and LEDs
+    if (hd.x > 0.0) {
+      col = vec3(0.025); rough = 0.12; metal = 0.9; coat = 1.0;
+      float drl = step(abs(hd.z - 0.55), 0.12) * step(0.05, hd.y) * step(hd.y, 0.93);
+      vec2 c4 = vec2(abs(hd.y - 0.13) - 0.045, abs(hd.z + 0.25) - 0.22);                // four-point cluster
+      float dots = step(abs(c4.x), 0.022) * step(abs(c4.y), 0.13);
+      lvEmit = vec3(1.0, 0.96, 0.88) * 3.5 * (drl + dots);
     }
   }`;
 
 function hypercarPaint(accent) {
-  return proceduralPaint(HC_LIVERY_GLSL, { uAccent: new THREE.Color(accent) }, { zone: true });
+  return proceduralPaint(HC_LIVERY_GLSL, { uAccent: new THREE.Color(accent) }, { zone: true, side: THREE.DoubleSide });
+}
+
+// Glass on the skin itself (windscreen, side windows, headlight lenses): a thin tinted dielectric. The physical BRDF
+// gives the Fresnel-weighted sky and sun reflection; the blend adds it on top of the cabin seen through the pane,
+// which is only dimmed by the tint, so reflections stay at full strength the way they do on real glass.
+function hypercarGlass() {
+  const m = new THREE.MeshPhysicalMaterial({
+    color: 0x1a2328, roughness: 0.03, metalness: 0, ior: 1.52, side: THREE.DoubleSide,
+    envMap: scene.environment, envMapIntensity: 2.2,
+    transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -1, polygonOffsetUnits: -4
+  });
+  m.blending = THREE.CustomBlending;
+  m.blendSrc = THREE.OneFactor;
+  m.blendDst = THREE.OneMinusSrcAlphaFactor;
+  m.onBeforeCompile = sh => {
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute float zone;\nvarying vec3 vLp;\nvarying vec3 vLn;\nvarying float vZone;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvLp = position; vLn = normal; vZone = zone;');
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', `#include <common>\nvarying vec3 vLp;\nvarying vec3 vLn;\nvarying float vZone;\n${HC_MASK_GLSL}`)
+      .replace('vec4 diffuseColor = vec4( diffuse, opacity );', `
+        float glassKind = hcGlass(vLp, normalize(vLn), vZone);
+        if (glassKind < 0.5) discard;
+        float frit = glassKind > 1.5 ? 0.0 : hcFrit(vLp, vZone);
+        vec4 diffuseColor = vec4( mix(diffuse, vec3(0.004), frit), opacity );`)
+      .replace('#include <opaque_fragment>', `
+        float fres = pow(1.0 - clamp(abs(dot(normal, geometryViewDir)), 0.0, 1.0), 5.0);
+        float tint = glassKind > 1.5 ? 0.06 : (vLp.z > 1.06 ? 0.14 : 0.24);          // windscreen clearer than the side glass
+        gl_FragColor = vec4(outgoingLight, mix(mix(tint, 1.0, fres), 1.0, frit));`);
+  };
+  m.customProgramCacheKey = () => 'hc-glass';
+  return m;
+}
+
+// Shadow caster for the skin: sunlight falls through the glass and the vents into the cabin and the wheel wells
+function hypercarShadow() {
+  const m = new THREE.MeshDepthMaterial({ depthPacking: THREE.RGBADepthPacking });
+  m.onBeforeCompile = sh => {
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nattribute float zone;\nvarying vec3 vLp;\nvarying vec3 vLn;\nvarying float vZone;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\nvLp = position; vLn = normal; vZone = zone;');
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', `#include <common>\nvarying vec3 vLp;\nvarying vec3 vLn;\nvarying float vZone;\n${HC_MASK_GLSL}`)
+      .replace('void main() {', 'void main() {\n  if (hcGlass(vLp, normalize(vLn), vZone) == 1.0 || hcVent(vLp, normalize(vLn)) == 1.0) discard;');
+  };
+  m.customProgramCacheKey = () => 'hc-shadow';
+  return m;
 }
 
 // Wing / fin profile in the side (z, y) plane, extruded across x
@@ -1377,81 +1505,128 @@ function aerofoil(chord, thick, span, camber = 0.05) {
   return g;
 }
 
+// Race-number plate: lit digits on black
+function numberPlate(n, w, h) {
+  const mat = new THREE.MeshStandardMaterial({
+    map: boardTexture(String(n), '#0a0a0c', '#ffffff', 256), roughness: 0.4,
+    emissive: 0xffffff, emissiveIntensity: 0.6
+  });
+  mat.emissiveMap = mat.map;
+  return new THREE.Mesh(new THREE.PlaneGeometry(w, h), mat);
+}
+
 function createHypercar(accent, number) {
   const car = new THREE.Group();
+  const { ZF, ZR, WB, R, ARCHES, surfaceY } = HC_BODY;
   const paint = hypercarPaint(accent);
   const black = new THREE.MeshPhysicalMaterial({ color: 0x0b0b0d, roughness: 0.5, metalness: 0.2, clearcoat: 0.35, clearcoatRoughness: 0.3 });
-  const mirrorGlass = new THREE.MeshStandardMaterial({ color: 0x8a96a4, metalness: 1, roughness: 0.1 });
-  const lamp = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xe4eeff, emissiveIntensity: 2.6 });
-  const { ZF, ZR, WB, R, RA, surfaceY, surfaceNormal } = HC_BODY;
+  const white = new THREE.MeshPhysicalMaterial({ color: 0xdbdde0, roughness: 0.24, clearcoat: 1, clearcoatRoughness: 0.05 });
+  const carbon = MAT.carbon;
+  const mirrorGlass = new THREE.MeshStandardMaterial({ color: 0xb4bcc6, metalness: 1, roughness: 0.03 });
 
-  // skin + caps
-  const { body, caps } = HC_BODY.skin();
-  addPart(car, body, paint);
+  // skin + caps, then the glass laid on the same surface (it only draws where the masks say glass)
+  const { body, glass: glassGeo, caps } = HC_BODY.skin();
+  const shell = addPart(car, body, paint);
+  shell.customDepthMaterial = hypercarShadow();
   for (const c of caps) addPart(car, c, paint);
+  const glass = hypercarGlass();
+  for (const g of [glassGeo, caps[0]]) {
+    const pane = addPart(car, g, glass);
+    pane.castShadow = false;
+    pane.renderOrder = 1;
+  }
 
-  // wheel-well liners seen through the arch openings
-  const liner = new THREE.CylinderGeometry(RA - 0.01, RA - 0.01, 0.36, 28, 1, true, -0.35, Math.PI + 0.7).rotateZ(Math.PI / 2);
+  // wheel-well liners seen through the arches; the front ones leave the top-rear open under the fender vents
   const linerMat = black.clone(); linerMat.side = THREE.DoubleSide;
-  for (const z of [WB, -WB]) for (const sx of [-1, 1]) addPart(car, liner, linerMat, sx * 0.8, R, z);
-
-  // floor, splitter, side planks, diffuser with strakes
-  addPart(car, new THREE.BoxGeometry(1.26, 0.03, 4.75), MAT.carbon, 0, 0.085, 0.15);
-  addPart(car, new THREE.BoxGeometry(1.94, 0.03, 0.34), MAT.carbon, 0, 0.09, ZF - 0.08);
-  for (const sx of [-1, 1]) {
-    addPart(car, new THREE.BoxGeometry(0.34, 0.03, 2.2), MAT.carbon, sx * 0.79, 0.085, 0);
-    addPart(car, new THREE.BoxGeometry(0.16, 0.012, 0.22), black, sx * 0.99, 0.27, ZF - 0.2, 0, sx * 0.25, sx * 0.25);   // dive planes
-    addPart(car, new THREE.BoxGeometry(0.14, 0.012, 0.18), black, sx * 0.99, 0.36, ZF - 0.3, 0, sx * 0.25, sx * 0.25);
-  }
-  addPart(car, taperedBox(1.5, 0.3, 1.5, 0.04, 0.55), black, 0, 0.07, ZR + 0.22);
-  for (let k = -3; k <= 3; k++) addPart(car, new THREE.BoxGeometry(0.012, 0.28, 0.5), black, k * 0.22, 0.08, ZR + 0.2);
-  addPart(car, new THREE.BoxGeometry(0.34, 0.2, 0.3), black, 0, 0.42, ZR + 0.1);              // crash structure
-  addPart(car, new THREE.BoxGeometry(0.14, 0.05, 0.02), MAT.tail, 0, 0.45, ZR - 0.06);        // rain light
-
-  // headlights: a slim LED bar on each nose corner with the four-point cluster at its inboard end
-  for (const sx of [-1, 1]) {
-    const x = sx * 0.7, z = ZF - 0.07, n = surfaceNormal(x, z);
-    const unit = new THREE.Group();
-    unit.position.set(x, surfaceY(x, z) + 0.003, z);
-    unit.quaternion.setFromUnitVectors(UP, n);
-    addPart(unit, new THREE.BoxGeometry(0.46, 0.012, 0.11), black);
-    addPart(unit, new THREE.BoxGeometry(0.36, 0.016, 0.034), lamp, sx * 0.03, 0, -0.02);
-    for (const [dx, dz] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
-      addPart(unit, new THREE.BoxGeometry(0.03, 0.018, 0.022), lamp, -sx * 0.17 + dx * 0.022, 0, 0.024 + dz * 0.015);
-    }
-    car.add(unit);
-  }
-  // full-width LED tail bar across the top of the rear
-  addPart(car, new THREE.BoxGeometry(1.7, 0.028, 0.02), MAT.tail, 0, 0.57, ZR - 0.005);
-
-  // mirrors on stalks on the fender crowns, either side of the windscreen
-  for (const sx of [-1, 1]) {
-    const x = sx * 0.66, z = 1.0, y = surfaceY(x, z);
-    const pod = addPart(car, new THREE.SphereGeometry(1, 16, 10), black, x + sx * 0.02, y + 0.075, z);
-    pod.scale.set(0.075, 0.032, 0.07);
-    addPart(car, new THREE.PlaneGeometry(0.13, 0.05), mirrorGlass, x + sx * 0.02, y + 0.075, z - 0.035, 0, Math.PI);
-    addPart(car, new THREE.BoxGeometry(0.012, 0.07, 0.05), black, x + sx * 0.02, y + 0.03, z + 0.01);
+  for (const [z, r] of ARCHES) {
+    const liner = new THREE.CylinderGeometry(r - 0.012, r - 0.012, 0.36, 28, 1, true, -0.35, z > 0 ? Math.PI / 2 + 0.3 : Math.PI + 0.7).rotateZ(Math.PI / 2);
+    for (const sx of [-1, 1]) addPart(car, liner, linerMat, sx * 0.8, R, z);
   }
 
-  // roof scoop and radio antenna
-  addPart(car, taperedBox(0.22, 0.04, 0.24, 0.11, 0.42), black, 0, surfaceY(0, -0.2) - 0.03, -0.2);
-  addPart(car, new THREE.BoxGeometry(0.2, 0.07, 0.01), new THREE.MeshStandardMaterial({ color: 0x020202, roughness: 1 }), 0, surfaceY(0, 0.0) + 0.03, 0.005);
-  strut(car, new THREE.Vector3(0, surfaceY(0, 0.35), 0.35), new THREE.Vector3(0, surfaceY(0, 0.35) + 0.32, 0.31), 0.004, black);
+  // floor, side planks, splitter following the curved nose, diffuser with strakes
+  addPart(car, new THREE.BoxGeometry(1.34, 0.03, 4.3), carbon, 0, 0.085, -0.05);
+  for (const sx of [-1, 1]) addPart(car, new THREE.BoxGeometry(0.3, 0.03, 2.3), carbon, sx * 0.82, 0.085, 0);
+  const sp = [];
+  for (let i = 0; i <= 24; i++) { const x = -0.97 + 1.94 * i / 24; sp.push(new THREE.Vector2(x, ZF + 0.025 - 0.11 * x * x)); }
+  sp.push(new THREE.Vector2(0.9, 2.0), new THREE.Vector2(-0.9, 2.0));
+  addPart(car, new THREE.ExtrudeGeometry(new THREE.Shape(sp), { depth: 0.025, bevelEnabled: false }).rotateX(Math.PI / 2).translate(0, 0.075, 0), carbon);
+  const ramp = Math.atan2(0.26, 0.62);
+  addPart(car, new THREE.BoxGeometry(1.46, 0.02, 0.67), black, 0, 0.205, ZR + 0.3, ramp);
+  for (let k = -3; k <= 3; k++) addPart(car, sideExtrude([[ZR + 0.62, 0.08], [ZR, 0.08], [ZR, 0.33]], 0.012, k * 0.21), black);
+  addPart(car, new THREE.BoxGeometry(0.34, 0.18, 0.25), black, 0, 0.38, ZR + 0.06);              // crash structure
+  addPart(car, new THREE.BoxGeometry(0.14, 0.05, 0.02), MAT.tail, 0, 0.42, ZR - 0.075);          // rain light
+  addPart(car, new THREE.BoxGeometry(1.72, 0.026, 0.02), MAT.tail, 0, 0.585, ZR - 0.004);         // full-width LED tail bar
 
-  // shark fin from the roof to the wing, race number on both faces
-  addPart(car, sideExtrude([[-0.35, 0.99], [-2.32, 1.1], [-2.44, 1.06], [-2.44, 0.6], [-1.2, 0.8], [-0.5, 0.9]], 0.022), black);
-  const numMat = new THREE.MeshStandardMaterial({ map: boardTexture(String(number), '#0b0b0d', '#f4f4f4', 256), roughness: 0.5, transparent: false });
-  for (const sx of [-1, 1]) addPart(car, new THREE.PlaneGeometry(0.46, 0.23), numMat, sx * 0.0125, 0.94, -1.55, 0, sx * Math.PI / 2);
-
-  // rear wing: main plane + flap between tall endplates, on two pylons
-  addPart(car, aerofoil(0.36, 0.11, 1.84), black, 0, 1.0, -2.3, 0.1);
-  addPart(car, aerofoil(0.18, 0.09, 1.84, 0.03), black, 0, 1.08, -2.5, 0.55);
+  // mirrors on stalks rising from the inside of the fender pods, beside the windscreen
   for (const sx of [-1, 1]) {
-    addPart(car, sideExtrude([[-2.04, 0.96], [-2.04, 1.1], [-2.62, 1.17], [-2.66, 0.66], [-2.3, 0.6], [-2.1, 0.75]], 0.018, sx * 0.93), black);
-    strut(car, new THREE.Vector3(sx * 0.24, 0.6, -2.28), new THREE.Vector3(sx * 0.24, 0.98, -2.34), 0.018, black);
+    const x = sx * 0.7, z = 1.02, y = Math.max(0.8, surfaceY(x, z) + 0.1);
+    const pod = addPart(car, new THREE.SphereGeometry(1, 20, 12), black, x, y, z);
+    pod.scale.set(0.115, 0.048, 0.07);
+    addPart(car, new THREE.PlaneGeometry(0.2, 0.075), mirrorGlass, x, y, z - 0.071, 0, Math.PI);
+    addPart(car, new THREE.BoxGeometry(0.014, y - surfaceY(x - sx * 0.04, z + 0.02) + 0.01, 0.05), black,
+      x - sx * 0.04, (y + surfaceY(x - sx * 0.04, z + 0.02)) / 2, z + 0.02);
   }
 
-  // wheels: black ten-spoke rims, wider rears
+  // roof scoop (mouth at the back of the roof), radio antenna
+  const scoop = addPart(car, taperedBox(0.18, 0.012, 0.2, 0.045, 0.55), black, 0, surfaceY(0, -0.14) - 0.012, -0.14);
+  scoop.rotation.x = -0.19;
+  strut(car, new THREE.Vector3(0, surfaceY(0, 0.54), 0.54), new THREE.Vector3(0, surfaceY(0, 0.54) + 0.26, 0.5), 0.004, black);
+
+  // shark fin from the engine cover to the wing, race number on both faces, ID light on top
+  addPart(car, sideExtrude([[-0.52, 0.95], [-1.08, 1.115], [-2.06, 1.115], [-2.13, 1.07], [-2.13, 0.62], [-1.2, 0.72], [-0.6, 0.9]], 0.024), white);
+  const finNum = new THREE.MeshStandardMaterial({ map: boardTexture(String(number), 'rgba(0,0,0,0)', '#111111', 256), transparent: true, alphaTest: 0.4, roughness: 0.4 });
+  for (const sx of [-1, 1]) addPart(car, new THREE.PlaneGeometry(0.5, 0.25), finNum, sx * 0.0135, 0.96, -1.6, 0, sx * Math.PI / 2).castShadow = false;
+  addPart(car, new THREE.BoxGeometry(0.05, 0.13, 0.32), black, 0, 1.17, -1.94);
+  addPart(car, new THREE.BoxGeometry(0.05, 0.1, 0.01), MAT.tail, 0, 1.17, -2.105);
+
+  // rear wing hung from the fin, between tall endplates that run down to the rear corners
+  addPart(car, aerofoil(0.42, 0.11, 1.94), black, 0, 1.03, -2.18, 0.08);
+  addPart(car, aerofoil(0.2, 0.09, 1.94, 0.03), black, 0, 1.085, -2.33, 0.5);
+  for (const sx of [-1, 1]) {
+    addPart(car, sideExtrude([[-2.06, 1.1], [-2.43, 1.1], [-2.43, 0.4], [-2.3, 0.3], [-2.15, 0.38], [-2.1, 0.7], [-2.06, 0.8]], 0.018, sx * 0.976), black);
+  }
+
+  // race number on the panel behind each front wheel
+  for (const sx of [-1, 1]) {
+    const plate = numberPlate(number, 0.26, 0.2);
+    plate.position.set(sx * 0.991, 0.37, 0.8);
+    plate.rotation.y = sx * Math.PI / 2;
+    car.add(plate);
+  }
+
+  // cabin: carbon tub up to the sills, bulkhead shaped to the canopy, dash, wheel and the driver (right-hand drive)
+  const cabin = new THREE.Group();
+  car.add(cabin);
+  const dx = -0.17;
+  addPart(cabin, new THREE.BoxGeometry(0.92, 0.46, 1.5), carbon, 0, 0.33, 0.55);
+  const bulk = [];
+  for (let i = 0; i <= 20; i++) { const x = -0.46 + 0.92 * i / 20; bulk.push(new THREE.Vector2(x, Math.max(0.6, surfaceY(x, 0.1) - 0.03))); }
+  bulk.push(new THREE.Vector2(0.46, 0.55), new THREE.Vector2(-0.46, 0.55));
+  addPart(cabin, new THREE.ExtrudeGeometry(new THREE.Shape(bulk), { depth: 0.03, bevelEnabled: false }), carbon, 0, 0, 0.07);
+  for (const s of [-1, 1]) addPart(cabin, new THREE.BoxGeometry(0.06, 0.24, 0.2), carbon, dx + s * 0.16, 0.84, 0.2);   // headrest wings
+  const dash = addPart(cabin, new THREE.BoxGeometry(0.84, 0.03, 0.4), carbon, 0, 0.62, 1.05);
+  dash.rotation.x = 0.25;
+  const screenMat = new THREE.MeshStandardMaterial({ color: 0x050607, emissive: 0x3d8bff, emissiveIntensity: 0.5, roughness: 0.3 });
+  addPart(cabin, new THREE.BoxGeometry(0.22, 0.12, 0.01), screenMat, dx, 0.69, 0.93, -0.5);
+  const wheel = new THREE.Group();
+  wheel.position.set(dx, 0.735, 0.74);
+  wheel.rotation.x = -0.35;
+  cabin.add(wheel);
+  addPart(wheel, new THREE.BoxGeometry(0.27, 0.15, 0.03), carbon);
+  for (const s of [-1, 1]) addPart(wheel, new THREE.CylinderGeometry(0.022, 0.022, 0.17, 10), black, s * 0.135, 0, 0);
+  addPart(wheel, new THREE.BoxGeometry(0.11, 0.055, 0.005), screenMat, 0, 0.02, -0.018);
+  strut(cabin, new THREE.Vector3(dx, 0.72, 0.76), new THREE.Vector3(dx, 0.64, 1.0), 0.02, carbon);
+  const suit = new THREE.MeshStandardMaterial({ color: 0x1d2230, roughness: 0.8 });
+  const helmet = new THREE.MeshPhysicalMaterial({ color: accent, roughness: 0.25, clearcoat: 1 });
+  addPart(cabin, new THREE.BoxGeometry(0.42, 0.14, 0.26), suit, dx, 0.64, 0.31);                    // shoulders + HANS
+  addPart(cabin, new THREE.SphereGeometry(0.125, 24, 16), helmet, dx, 0.86, 0.33);
+  addPart(cabin, new THREE.SphereGeometry(0.128, 24, 8, Math.PI / 2 - 0.9, 1.8, 1.3, 0.5), MAT.glass, dx, 0.86, 0.33);   // visor
+  for (const s of [-1, 1]) {
+    strut(cabin, new THREE.Vector3(dx + s * 0.19, 0.66, 0.36), new THREE.Vector3(dx + s * 0.15, 0.64, 0.58), 0.042, suit);
+    strut(cabin, new THREE.Vector3(dx + s * 0.15, 0.64, 0.58), new THREE.Vector3(dx + s * 0.135, 0.72, 0.73), 0.036, suit);
+  }
+
+  // wheels: black ten-spoke 18" rims, wider rears
   const style = { rim: MAT.rimDark, spoke: MAT.spokeDark, spokes: 5 };
   const wheels = [];
   for (const [z, w] of [[WB, 0.29], [-WB, 0.34]]) {
@@ -1466,8 +1641,8 @@ function createHypercar(accent, number) {
   car.userData = {
     wheels,
     dustPoints: [new THREE.Vector3(-0.85, 0.12, -2.2), new THREE.Vector3(0.85, 0.12, -2.2)],
-    vortexPoints: [new THREE.Vector3(-0.94, 1.14, -2.65), new THREE.Vector3(0.94, 1.14, -2.65)],
-    onboard: new THREE.Vector3(0, 1.16, 0.32)     // roof cam: canopy, bonnet and fender crowns in view
+    vortexPoints: [new THREE.Vector3(-0.976, 1.1, -2.43), new THREE.Vector3(0.976, 1.1, -2.43)],
+    onboard: new THREE.Vector3(0, 1.125, 0.62)   // roof cam ahead of the antenna: bonnet, fender vents and mirrors in view
   };
   return splitBody(car);
 }
