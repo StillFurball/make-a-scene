@@ -902,10 +902,11 @@ function splitBody(car) {
 
 // Physical paint whose colour, roughness, metalness and clearcoat come from a GLSL livery(col, rough, metal, coat)
 // function of the body-space position vLp and normal vLn; the livery may also write lvEmit (emissive radiance) or
-// discard. Uniforms: numbers become floats, THREE.Colors vec3s. `zone` adds the per-vertex vZone attribute.
+// discard. Uniforms: numbers become floats, THREE.Colors vec3s, textures sampler2Ds. `zone` adds the per-vertex
+// vZone attribute.
 function proceduralPaint(glsl, uniforms, { zone = false, side = THREE.FrontSide } = {}) {
   const m = new THREE.MeshPhysicalMaterial({ color: 0xffffff, roughness: 0.3, clearcoat: 1, clearcoatRoughness: 0.05, side });
-  const decl = Object.entries(uniforms).map(([k, v]) => `uniform ${v.isColor ? 'vec3' : 'float'} ${k};`).join('\n');
+  const decl = Object.entries(uniforms).map(([k, v]) => `uniform ${v.isTexture ? 'sampler2D' : v.isColor ? 'vec3' : 'float'} ${k};`).join('\n');
   const vary = `varying vec3 vLp;\nvarying vec3 vLn;\n${zone ? 'varying float vZone;' : ''}`;
   m.onBeforeCompile = sh => {
     for (const [k, v] of Object.entries(uniforms)) sh.uniforms[k] = { value: v };
@@ -926,13 +927,13 @@ function proceduralPaint(glsl, uniforms, { zone = false, side = THREE.FrontSide 
 }
 
 // Skin through closed rings of Vector3 (equal point counts), faces pointing away from each ring's centre;
-// the two end rings are capped flat.
-function loftGeometry(rings) {
+// the two end rings are capped flat unless caps is false.
+function loftGeometry(rings, { caps = true } = {}) {
   const P = rings[0].length, pos = [], idx = [];
   const centre = r => r.reduce((c, v) => c.add(v), new THREE.Vector3()).divideScalar(r.length);
   for (const ring of rings) for (const v of ring) pos.push(v.x, v.y, v.z);
   // winding from a well-formed quad in the middle
-  const m = Math.floor(rings.length / 2), r0 = rings[m], r1 = rings[m + 1], c0 = centre(r0);
+  const m = Math.min(Math.floor(rings.length / 2), rings.length - 2), r0 = rings[m], r1 = rings[m + 1], c0 = centre(r0);
   let j0 = 0;
   r0.forEach((v, j) => { if (v.distanceTo(c0) > r0[j0].distanceTo(c0)) j0 = j; });
   const e1 = r0[(j0 + 1) % P].clone().sub(r0[j0]), e2 = r1[j0].clone().sub(r0[j0]);
@@ -943,7 +944,7 @@ function loftGeometry(rings) {
       idx.push(...(flip ? [a, c, b, b, c, d] : [a, b, c, b, d, c]));
     }
   }
-  for (const [end, next] of [[rings[0], rings[1]], [rings[rings.length - 1], rings[rings.length - 2]]]) {
+  for (const [end, next] of caps ? [[rings[0], rings[1]], [rings[rings.length - 1], rings[rings.length - 2]]] : []) {
     const axis = centre(end).sub(centre(next)).normalize();
     const u = new THREE.Vector3().crossVectors(axis, Math.abs(axis.y) < 0.9 ? UP : new THREE.Vector3(1, 0, 0)).normalize();
     const v = new THREE.Vector3().crossVectors(axis, u);
@@ -983,196 +984,681 @@ function superRing(z, { xc = 0, w, b, t, p = 2.5, taper = 0, under = 0, shapeY =
   return ring;
 }
 
-/* ---------- 7a. F1 Car (2019 rules, shape and livery after the Mercedes W10) ---------- */
-// Real dimensions: 3.72 m wheelbase, ~5.5 m long, 2.0 m wide, 13" rims on 0.66 m tyres (305 front / 405 rear),
-// 2.0 m wide simplified front wing, 1.05 m rear wing. Silver over black with teal accents, no sponsors or logos.
+/* ---------- 7a. F1 Car (Mercedes-AMG F1 W10, 2019, built 1:1 to the FIA technical regulations) ---------- */
+// Dimensions come from the FIA Formula One Technical Regulations of 30 April 2019 (the 2020 edition, which carried
+// the 2019 bodywork rules over) and from calibrated side, front and rear photos of the W10:
+//  - 3.698 m wheelbase, front / rear track 1.625 / 1.540 m, 2.000 m over the tyres; 1.16 deg static rake with the
+//    reference plane (the underside of the floor) 30 mm above the road at the front axle and 105 mm at the rear
+//  - 670 mm Pirelli tyres on 13" OZ rims; complete wheels 374 mm wide at the front and 459 mm at the rear
+//  - front wing 2.0 m wide, its leading edge on the FIA outline (R500 at the centre, 1215 mm ahead of the front
+//    axle, then 1225 mm less a fifth of the distance from the centre line); the centre 500 mm is the FIA's
+//    own profile (Drawing 7, trailing edge 86.65 mm up), outboard a main plane and four flaps up to 300 mm high and
+//    endplates 930 mm out; nose tip 1110 mm ahead of the axle on two pylons, the cape beneath it
+//  - survival cell sections, cockpit opening (plane C-C 1810 mm behind the front axle), halo (front fixing 975 mm
+//    ahead of C-C, 640 mm up) and roll hoop at 945 mm per Articles 15.2-15.5
+//  - sidepods, engine cover and fin inside Articles 3.5.1-3.5.7 (the fin rides the 3.5.1c line); stepped floor with
+//    the 300 mm plank; diffuser rising to 175 mm at 350 mm behind the rear axle
+//  - rear wing between 150 and 500 mm behind the rear axle and 650-870 mm up, 1050 mm over the endplates, with the
+//    DRS flap pivoting at its trailing edge (Art. 3.6.8): 12 mm slot closed, 79 mm open; crash structure, rain
+//    light and tailpipe per Articles 3.6.5 and 5.8. Overall 5.70 m long
+// Livery: silver into black through a dot field, teal swooshes, white and black race numbers; no sponsors or logos.
+const F1_ZF = 1.849, F1_ZR = -1.849;          // front / rear wheel centre lines (3.698 m wheelbase)
+const F1_RAKE = 1.16 * Math.PI / 180;         // static rake of the reference plane, nose down
+const F1_HF = 0.030;                          // reference plane above the road at the front wheel centre line
+const F1_TEAL = 0x00d2be;
+const f1se = (t, p) => (t = Math.abs(t)) >= 1 ? 0 : Math.pow(1 - Math.pow(t, p), 1 / p);   // superellipse arc
+const f1smax = (a, b, k) => { const q = Math.max(k - Math.abs(a - b), 0) / k; return Math.max(a, b) + q * q * k / 4; };
+
+// FIA Drawing 7: the one front-wing profile allowed within 250 mm of the car centre line, in mm from its lower
+// trailing-edge point (x forward-negative, z up): lower surface from the trailing edge to the leading edge, then upper
+const F1_NEUTRAL = [
+  [0, 0], [-2.398, -0.398], [-8.372, -1.368], [-16.149, -2.604], [-25.159, -3.987], [-35.076, -5.427],
+  [-45.661, -6.852], [-56.726, -8.191], [-68.126, -9.375], [-79.732, -10.352], [-91.431, -11.073], [-103.126, -11.507],
+  [-114.728, -11.650], [-126.161, -11.496], [-137.354, -11.056], [-148.236, -10.357], [-158.752, -9.425],
+  [-168.842, -8.303], [-178.452, -7.017], [-187.530, -5.580], [-196.029, -4.008], [-203.897, -2.303],
+  [-211.091, -0.476], [-217.563, 1.472], [-223.270, 3.527], [-228.183, 5.691], [-232.251, 7.948], [-235.436, 10.288],
+  [-237.705, 12.704], [-239.021, 15.158], [-239.347, 17.719], [-238.936, 19.631], [-237.523, 21.906],
+  [-235.173, 24.031], [-231.914, 25.960], [-227.784, 27.681], [-222.823, 29.190], [-217.070, 30.488],
+  [-210.571, 31.569], [-203.361, 32.432], [-195.493, 33.077], [-187.006, 33.506], [-177.949, 33.719],
+  [-168.375, 33.711], [-158.335, 33.474], [-147.886, 33.000], [-137.088, 32.257], [-126.006, 31.209],
+  [-114.705, 29.846], [-103.258, 28.171], [-91.745, 26.187], [-80.239, 23.911], [-68.844, 21.386], [-57.651, 18.663],
+  [-46.779, 15.817], [-36.359, 12.927], [-26.557, 10.093], [-17.578, 7.412], [-9.710, 5.013], [-3.418, 3.066],
+  [0.137, 1.955]
+];
+// front-wing leading edge in plan (Art. 3.3): metres ahead of the front axle at |x|, R500 at the centre
+const f1Periph = ax => ax < 0.098 ? 0.7151 + Math.sqrt(0.25 - ax * ax) : 1.225 - 0.2 * ax;
+
+// Aerofoil section [u, v] in chord units, leading edge to trailing edge over the upper surface and back under:
+// NACA four-digit thickness t, camber k bowing downward (an inverted, downforce section), maximum camber at 40 %
+function f1Foil(t, k, n) {
+  const h = n / 2, up = [], lo = [];
+  for (let i = 0; i <= h; i++) {
+    const u = (1 - Math.cos(i / h * Math.PI)) / 2;
+    const yt = 5 * t * (0.2969 * Math.sqrt(u) - 0.126 * u - 0.3516 * u * u + 0.2843 * u ** 3 - 0.1036 * u ** 4);
+    const yc = -k * (u < 0.4 ? (0.8 * u - u * u) / 0.16 : (0.2 + 0.8 * u - u * u) / 0.36);
+    up.push([u, yc + yt]); lo.push([u, yc - yt]);
+  }
+  return [...up, ...lo.slice(1, -1).reverse()];
+}
+// that section as a ring in the plane x = le.x (for lofting across the span): leading edge at le, chord c running
+// rearward at incidence a (trailing edge up for a > 0)
+function foilRing(le, c, a, t, k, n = 32) {
+  const ca = Math.cos(a), sa = Math.sin(a);
+  return f1Foil(t, k, n).map(([u, v]) => new THREE.Vector3(le.x, le.y + c * (u * sa + v * ca), le.z - c * (u * ca - v * sa)));
+}
+// lowest point of such a section below its leading edge
+const f1FoilLow = (c, a, t, k) => Math.min(...f1Foil(t, k, 64).map(([u, v]) => c * (u * Math.sin(a) + v * Math.cos(a))));
+
+// Paint for every painted part, in reference-plane coordinates (y up from the reference plane, z forward with the
+// front axle at 1.849). uPart: 0 body, 1 front wing, 2 halo, 3 rear-wing main plane, 4 DRS flap (its own frame).
 const F1_LIVERY_GLSL = /* glsl */`
+  float lin(float x, float x0, float y0, float x1, float y1) { return mix(y0, y1, clamp((x - x0) / (x1 - x0), 0.0, 1.0)); }
+  float fall(float a, float b, float x) { return 1.0 - smoothstep(a, b, x); }
+  // centre heights of the teal swooshes on the nose and chassis (A) and on the sidepod (B), s metres behind the axle
+  float swooshA(float s) {
+    return s < -0.15 ? lin(s, -0.70, 0.27, -0.15, 0.385) : s < 0.2 ? lin(s, -0.15, 0.385, 0.2, 0.44)
+         : s < 0.5 ? lin(s, 0.2, 0.44, 0.5, 0.458) : s < 0.85 ? lin(s, 0.5, 0.458, 0.85, 0.425)
+         : s < 1.1 ? lin(s, 0.85, 0.425, 1.1, 0.385) : lin(s, 1.1, 0.385, 1.4, 0.33);
+  }
+  float swooshB(float s) {
+    return s < 1.8 ? lin(s, 1.4, 0.305, 1.8, 0.27) : s < 2.3 ? lin(s, 1.8, 0.27, 2.3, 0.235) : lin(s, 2.3, 0.235, 2.8, 0.22);
+  }
   void livery(out vec3 col, out float rough, out float metal, out float coat) {
     vec3 p = vLp, n = normalize(vLn);
-    float ax = abs(p.x);
-    col = vec3(0.6, 0.62, 0.64); rough = 0.24; metal = 0.85; coat = 1.0;
-    bool blk = false, teal = false;
-    if (uPart < 0.5) {                                                   // nose, tub, engine cover, sidepods
-      float line = p.z > 1.85 ? 0.21 : p.z > 0.85 ? mix(0.3, 0.21, (p.z - 0.85)) : mix(0.3, 0.42, smoothstep(-1.4, 0.4, p.z));
-      blk = p.y < line || n.y < -0.4 || p.z < -1.75;
-      teal = !blk && p.y < line + 0.03 && p.z < 0.75 && p.z > -1.6;    // pin line along the silver / black split
-      blk = blk || (ax < 0.2 && p.z > -0.13 && p.z < 0.72 && p.y > 0.5 && n.y > 0.2 && p.y < 0.645);   // cockpit
-      blk = blk || (n.z > 0.45 && p.y > 0.69 && p.z < -0.1 && p.z > -0.4);                            // airbox mouth
-      blk = blk || (n.z > 0.8 && ax > 0.3);                                                            // sidepod inlets
-      teal = teal && !blk;
-    } else {                                                             // front wing
-      blk = ax > 0.9 || n.y < -0.5;
-      teal = !blk && abs(ax - 0.805) < 0.016;
+    float s = 1.849 - p.z, ax = abs(p.x);
+    float blk = 0.0, teal = 0.0, white = 0.0;
+    if (uPart < 0.5) {
+      // silver into black through a field of shrinking silver dots, running rearward and downward
+      float a0 = mix(2.55, 2.12, clamp((p.y - 0.35) / 0.55, 0.0, 1.0));
+      float c = smoothstep(a0, a0 + 0.75, s);
+      vec2 uv = (abs(n.x) > 0.5 ? p.zy : p.zx) / 0.034;
+      uv.x += 0.5 * mod(floor(uv.y), 2.0);
+      float d = length(fract(uv) - 0.5), r = 0.72 * sqrt(1.0 - c), aa = fwidth(d) + 1e-4;
+      blk = c >= 1.0 ? 1.0 : smoothstep(r - aa, r + aa, d);
+      // teal swooshes, black below them
+      float flank = smoothstep(0.2, 0.5, abs(n.x));
+      float y0 = s < 1.4 ? swooshA(s) : swooshB(s);
+      float h0 = s < 1.4 ? 0.017 * smoothstep(-0.72, -0.5, s) * fall(1.25, 1.42, s)
+                         : 0.019 * smoothstep(1.38, 1.5, s) * fall(2.3, 2.8, s);
+      if (s > -0.7 && s < 2.8) {
+        teal = flank * fall(h0 - 0.002, h0 + 0.002, abs(p.y - y0));
+        if (p.y < y0 - h0) blk = max(blk, flank);
+      }
+      if (s >= 2.8 && p.y < 0.22) blk = max(blk, flank);
+      if (n.y < -0.4) blk = 1.0;                                                          // undersides
+      if (s > 0.95 && s < 1.87 && ax < 0.268 && p.y < 0.612 && p.y > 0.2) blk = 1.0;       // cockpit
+      if (s > 1.78 && s < 1.95 && n.z > 0.2 && length(vec2(p.x / 0.118, (p.y - 0.842) / 0.098)) < 1.0) blk = 1.0;
+      if (n.z > 0.85 && s < 1.45 && ax > 0.3) blk = 1.0;                                  // back of the sidepod inlets
+      // race numbers: white on the engine cover and fin, black on the chassis ahead of the cockpit
+      if (abs(n.x) > 0.3 && s > 3.2 && s < 3.64 && p.y > 0.45 && p.y < 0.67) {
+        float u = p.x > 0.0 ? (s - 3.2) / 0.44 : (3.64 - s) / 0.44;
+        white = step(0.5, texture(uNum, vec2(u, (p.y - 0.45) / 0.22)).a);
+      }
+      if (n.y > 0.55 && s > 0.39 && s < 0.54 && ax < 0.15)
+        blk = max(blk, step(0.5, texture(uNum, vec2((p.x + 0.15) / 0.3, (s - 0.39) / 0.15)).a));
+    } else if (uPart < 1.5) {                                                             // front wing
+      float u = 1.849 + (ax < 0.098 ? 0.7151 + sqrt(0.25 - ax * ax) : 1.225 - 0.2 * ax) - p.z;
+      if (ax > 0.25 && u > 0.2) {                                                         // the four flaps
+        blk = smoothstep(0.7, 0.86, ax);
+        teal = fall(0.013, 0.021, abs(ax - 0.662));
+      }
+      if (n.y < -0.35) blk = 1.0;
+    } else if (uPart < 2.5) {                                                             // halo
+      blk = n.y < -0.15 ? 1.0 : 0.0;
+    } else if (uPart < 3.5) {                                                             // rear-wing main plane
+      blk = 1.0;
+    } else {                                                                              // DRS flap: teal on top
+      teal = step(0.0, n.y);
+      blk = 1.0 - teal;
     }
-    if (teal) { col = uAccent; rough = 0.22; metal = 0.25; }
-    if (blk) { col = vec3(0.012); rough = 0.45; metal = 0.3; coat = 0.35; }
+    col = mix(mix(vec3(0.6, 0.62, 0.64), vec3(0.012), blk), uAccent, teal);
+    rough = mix(mix(0.2, 0.42, blk), 0.24, teal);
+    metal = mix(mix(0.9, 0.3, blk), 0.3, teal);
+    coat = mix(1.0, 0.5, blk * (1.0 - teal));
+    if (white > 0.5) { col = vec3(0.9); rough = 0.3; metal = 0.0; coat = 1.0; }
   }`;
+
+// race number for the paint (alpha = digits), stretched to the broad W10 figures
+function f1NumberTexture(n) {
+  const c = document.createElement('canvas'); c.width = 256; c.height = 128;
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff'; g.font = '800 168px "Barlow Condensed", sans-serif';
+  g.textAlign = 'center'; g.textBaseline = 'middle';
+  g.translate(128, 64); g.scale(1.3, 1);
+  g.fillText(String(n), 0, 8);
+  return new THREE.CanvasTexture(c);
+}
+
+const F1_WHEEL_MAT = {
+  rim:   new THREE.MeshStandardMaterial({ color: 0x17181b, metalness: 0.6, roughness: 0.38, side: THREE.DoubleSide }),
+  lip:   new THREE.MeshStandardMaterial({ color: F1_TEAL, metalness: 0.3, roughness: 0.3 }),
+  nut:   new THREE.MeshStandardMaterial({ color: 0x2b2d31, metalness: 0.8, roughness: 0.3 }),
+  dot:   new THREE.MeshStandardMaterial({ color: 0xc8f000, emissive: 0x6a8000, roughness: 0.4 }),
+  scoop: new THREE.MeshStandardMaterial({ color: 0x0b0b0c, roughness: 0.5, side: THREE.DoubleSide }),
+  band:  new Map()
+};
+
+// 13" OZ wheel on a 670 mm Pirelli: lathe-turned tyre with the compound band on both sidewalls, recessed spokes
+// behind the teal lip (FIA rim-spoke exclusion 25 mm front / 30 mm rear), single centre-lock nut, brake duct.
+// sx = +1 for a wheel on the car's left. The brake duct sits in the non-spinning group and steers with the wheel.
+function createF1Wheel(front, sx, bandColor) {
+  // complete wheel 374 / 459 mm wide (the band 0.3 mm proud of the widest point keeps the car inside 2.000 m)
+  const R = 0.335, hw = front ? 0.1871 : 0.2296, rim = front ? 0.174 : 0.2146, tw = hw - 0.0625, bead = rim + 0.003;
+  const group = new THREE.Group(), side = new THREE.Group(), spin = new THREE.Group();
+  side.scale.x = sx;                          // built for the left side, mirrored for the right
+  group.add(side); side.add(spin);
+  const { rim: darkRim, lip: tealMat } = F1_WHEEL_MAT;
+  const carbon = MAT.carbon;
+  // tyre profile [radius, axial] over the outer sidewall, bead to tread: the sidewall bulges to the full width at
+  // R 265 mm, then the shoulder rolls round to the flat tread
+  const wall = [[0.179, bead], [0.186, bead + 0.4 * (hw - bead)], [0.2, bead + 0.75 * (hw - bead)],
+    [0.22, bead + 0.92 * (hw - bead)], [0.245, hw - 0.0003], [0.265, hw]];
+  for (let k = 1; k <= 8; k++) {
+    const th = (1 - k / 8) * Math.PI / 2;
+    wall.push([0.265 + 0.07 * Math.cos(th) ** (2 / 2.6), tw + 0.0625 * Math.sin(th) ** (2 / 2.6)]);
+  }
+  const prof = [...wall.map(([r, a]) => [r, -a]), [0.3351, -tw * 0.5], [0.3352, 0], [0.3351, tw * 0.5], ...wall.slice().reverse()];
+  const lathe = (pts, seg = 72) => new THREE.LatheGeometry(pts.map(([r, a]) => new THREE.Vector2(r, a)), seg).rotateZ(-Math.PI / 2);
+  addPart(spin, lathe(prof), MAT.tire);
+  // compound band, laid on the sidewall 0.6 mm proud
+  const wallAt = r => { for (let i = 1; i < wall.length; i++) if (r <= wall[i][0]) return lerp(wall[i - 1][1], wall[i][1], (r - wall[i - 1][0]) / (wall[i][0] - wall[i - 1][0])); return tw; };
+  const bandPts = [];
+  for (let r = 0.262; r <= 0.2861; r += 0.004) bandPts.push([r, wallAt(r) + 0.0003]);
+  if (!F1_WHEEL_MAT.band.has(bandColor)) F1_WHEEL_MAT.band.set(bandColor, new THREE.MeshStandardMaterial({ color: bandColor, roughness: 0.6 }));
+  const bandMat = F1_WHEEL_MAT.band.get(bandColor);
+  addPart(spin, lathe(bandPts.slice().reverse()), bandMat);
+  addPart(spin, lathe(bandPts.map(([r, a]) => [r, -a])), bandMat);
+  // rim: barrel, teal outer lip, dark inner flange
+  addPart(spin, new THREE.CylinderGeometry(0.1655, 0.1655, 2 * rim, 48, 1, true).rotateZ(Math.PI / 2), darkRim);
+  addPart(spin, lathe([[0.163, rim - 0.002], [0.1815, rim - 0.002], [0.1815, rim + 0.009], [0.163, rim + 0.009]], 64), tealMat);
+  addPart(spin, lathe([[0.163, -rim - 0.009], [0.1815, -rim - 0.009], [0.1815, -rim + 0.002], [0.163, -rim + 0.002]], 48), darkRim);
+  // spokes recessed behind the exclusion depth, hub and nut with its yellow-green retention dot
+  const face = rim + 0.009 - (front ? 0.025 : 0.03);
+  for (let k = 0; k < 10; k++) {
+    const a = k * Math.PI / 5;
+    addPart(spin, new THREE.BoxGeometry(0.012, 0.106, 0.016), darkRim, face - 0.006, Math.sin(a) * 0.112, Math.cos(a) * 0.112, -a);
+  }
+  addPart(spin, new THREE.CylinderGeometry(0.062, 0.068, 0.03, 24).rotateZ(Math.PI / 2), darkRim, face - 0.01);
+  const nutOut = rim + 0.004;                 // outer face of the nut, inside the rim's outer face
+  addPart(spin, new THREE.CylinderGeometry(0.045, 0.045, 0.045, 6).rotateZ(Math.PI / 2), F1_WHEEL_MAT.nut, nutOut - 0.0225);
+  addPart(spin, new THREE.CircleGeometry(0.013, 16).rotateY(Math.PI / 2), F1_WHEEL_MAT.dot, nutOut + 0.0003);
+  // brake drum behind the spokes, its vanes showing through
+  addPart(spin, new THREE.CylinderGeometry(0.158, 0.158, 0.02, 40).rotateZ(Math.PI / 2), carbon, face - 0.07);
+  for (let k = 0; k < 16; k++) {
+    const a = k * Math.PI / 8;
+    addPart(spin, new THREE.BoxGeometry(0.02, 0.07, 0.004), carbon, face - 0.05, Math.sin(a) * 0.12, Math.cos(a) * 0.12, -a);
+  }
+  // brake duct on the inboard side (inside the R180 / R330 volumes and 120 mm from the rim, Art. 11.4)
+  const inb = -rim - 0.009;
+  if (front) {
+    addPart(side, new THREE.CylinderGeometry(0.156, 0.156, 0.085, 32).rotateZ(Math.PI / 2), carbon, inb - 0.05);
+    const scoop = addPart(side, new THREE.CylinderGeometry(0.038, 0.044, 0.09, 16, 1, true), F1_WHEEL_MAT.scoop, inb - 0.065, 0.02, 0.135, Math.PI / 2);
+    scoop.scale.set(0.8, 1, 2);
+    addPart(side, sideExtrude([[0.2, -0.13], [0.2, 0.12], [0.05, 0.165], [-0.13, 0.12], [-0.16, -0.05], [-0.06, -0.15]], 0.006), carbon, inb - 0.1);
+    addPart(side, new THREE.BoxGeometry(0.05, 0.005, 0.17), carbon, inb - 0.075, 0.135, 0.07);
+  } else {
+    addPart(side, new THREE.CylinderGeometry(0.152, 0.152, 0.07, 32).rotateZ(Math.PI / 2), carbon, inb - 0.04);
+    addPart(side, sideExtrude([[0.29, -0.15], [0.3, 0.15], [-0.05, 0.16], [-0.17, 0.08], [-0.17, -0.1], [-0.05, -0.16]], 0.008), carbon, inb - 0.085);
+    for (const y of [0.075, 0.11, 0.145]) addPart(side, new THREE.BoxGeometry(0.06, 0.005, 0.26 - y), carbon, inb - 0.12, y, 0.14 - y / 3);
+  }
+  mergeByMaterial(spin);
+  spin.userData.keep = true;
+  mergeByMaterial(side);
+  return { group, spin, r: R };
+}
+
+// Merge the static meshes under a group into one mesh per material (keeps the draw calls down); a child whose
+// userData.keep is set is left alone with everything below it.
+function mergeByMaterial(group) {
+  group.updateMatrixWorld(true);
+  const inv = group.matrixWorld.clone().invert(), buckets = new Map(), done = [];
+  group.traverse(m => {
+    if (!m.isMesh) return;
+    for (let o = m; o !== group; o = o.parent) if (o.userData.keep) return;
+    const g = m.geometry.index ? m.geometry.toNonIndexed() : m.geometry.clone();
+    if (!g.attributes.normal) g.computeVertexNormals();
+    g.applyMatrix4(new THREE.Matrix4().multiplyMatrices(inv, m.matrixWorld));
+    if (!buckets.has(m.material)) buckets.set(m.material, []);
+    buckets.get(m.material).push(g);
+    done.push(m);
+  });
+  for (const m of done) m.parent.remove(m);
+  for (const o of [...group.children]) if (o.isGroup && !o.userData.keep && o.children.length === 0) group.remove(o);
+  for (const [mat, geos] of buckets) {
+    const count = geos.reduce((n, g) => n + g.attributes.position.count, 0);
+    const pos = new Float32Array(count * 3), nor = new Float32Array(count * 3);
+    let o = 0;
+    for (const g of geos) {
+      pos.set(g.attributes.position.array, o * 3);
+      nor.set(g.attributes.normal.array, o * 3);
+      o += g.attributes.position.count;
+    }
+    const merged = new THREE.BufferGeometry();
+    merged.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    merged.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+    addPart(group, merged, mat);
+  }
+}
 
 function createOpenWheelCar(number, tcamColor) {
   const car = new THREE.Group();
-  const TEAL = 0x00d2be;
-  const body = proceduralPaint(F1_LIVERY_GLSL, { uPart: 0, uAccent: new THREE.Color(TEAL) });
-  const wingPaint = proceduralPaint(F1_LIVERY_GLSL, { uPart: 1, uAccent: new THREE.Color(TEAL) }, { side: THREE.DoubleSide });
-  const silver = new THREE.MeshPhysicalMaterial({ color: 0x9a9ea3, metalness: 0.85, roughness: 0.24, clearcoat: 1, clearcoatRoughness: 0.05 });
-  const teal = new THREE.MeshPhysicalMaterial({ color: TEAL, metalness: 0.25, roughness: 0.22, clearcoat: 1 });
+  // reference-plane frame: y = height above the reference plane, tilted nose-down by the static rake
+  const ref = new THREE.Group();
+  ref.rotation.x = F1_RAKE;
+  ref.position.y = F1_HF + F1_ZF * Math.sin(F1_RAKE);
+  car.add(ref);
+  ref.updateMatrix();
+  const fromRoad = ref.matrix.clone().invert();
+  const road = (x, y, z) => new THREE.Vector3(x, y, z).applyMatrix4(fromRoad);   // road frame -> reference frame
+  const Z = s => F1_ZF - s;                                                        // s = metres behind the front axle
+  const V = (x, y, s) => new THREE.Vector3(x, y, Z(s));
+  const toRoad = (x, y, s) => V(x, y, s).applyMatrix4(ref.matrix);                // reference frame -> road frame
+  const numTex = f1NumberTexture(number);
+  const paint = (part, side = THREE.FrontSide) => proceduralPaint(F1_LIVERY_GLSL, { uPart: part, uAccent: new THREE.Color(F1_TEAL), uNum: numTex }, { side });
+  const body = paint(0), fwPaint = paint(1, THREE.DoubleSide), haloPaint = paint(2);
+  const rwPaint = paint(3, THREE.DoubleSide), flapPaint = paint(4, THREE.DoubleSide);
   const black = MAT.carbon;
-  const ZN = 2.98, WB = 1.86, R = 0.33;   // nose tip, half wheelbase, tyre radius
-
-  // --- nose, monocoque, airbox and engine cover: one loft
-  const top    = spline([[ZN, 0.27], [2.6, 0.31], [2.2, 0.4], [1.86, 0.5], [1.3, 0.6], [0.8, 0.65], [0.3, 0.66], [-0.1, 0.66], [-0.17, 0.69], [-0.33, 0.96], [-0.6, 0.93], [-1.0, 0.8], [-1.5, 0.58], [-1.9, 0.42], [-2.25, 0.33]]);
-  const bottom = spline([[ZN, 0.17], [2.6, 0.16], [2.2, 0.19], [1.86, 0.22], [1.4, 0.12], [0.8, 0.08], [-1.5, 0.08], [-1.8, 0.14], [-2.25, 0.2]]);
-  const halfW  = spline([[ZN, 0.07], [2.6, 0.09], [2.2, 0.11], [1.86, 0.14], [1.3, 0.21], [0.8, 0.27], [0.2, 0.29], [-0.3, 0.3], [-0.8, 0.28], [-1.3, 0.22], [-1.8, 0.14], [-2.25, 0.07]]);
-  const taper  = spline([[ZN, 0.25], [1.86, 0.3], [0.0, 0.3], [-0.2, 0.82], [-0.7, 0.8], [-1.1, 0.6], [-2.25, 0.4]]);
-  const pExp   = spline([[ZN, 2.6], [1.5, 3.0], [-0.1, 3.0], [-0.5, 2.4], [-2.25, 2.4]]);
-  const dip    = z => 0.15 * smoothstep(-0.15, -0.06, z) * smoothstep(0.74, 0.62, z);   // cockpit opening
-  const tubRings = [];
-  for (let z = -2.25; z < ZN; z += 0.02) tubRings.push(z);
-  tubRings.push(ZN);
-  const tub = loftGeometry(tubRings.map(z => superRing(z, {
-    w: halfW(z), b: bottom(z), t: top(z), p: pExp(z), taper: taper(z),
-    shapeY: (x, y, v) => y - dip(z) * Math.max(0, 1 - (x / 0.2) ** 4) * smoothstep(0.2, 0.9, v)
-  }, 56)));
-  addPart(car, tub, body);
-
-  // --- sidepods: slim and deeply undercut, tapering into the coke-bottle
-  const spX = spline([[0.72, 0.47], [0.4, 0.5], [-0.3, 0.47], [-0.9, 0.37], [-1.55, 0.22]]);
-  const spW = spline([[0.72, 0.17], [0.4, 0.21], [-0.3, 0.2], [-0.9, 0.13], [-1.55, 0.05]]);
-  const spT = spline([[0.72, 0.6], [0.4, 0.6], [-0.3, 0.55], [-0.9, 0.42], [-1.55, 0.22]]);
-  const spZ = [];
-  for (let z = -1.55; z < 0.72; z += 0.03) spZ.push(z);
-  spZ.push(0.72);
-  const pod = loftGeometry(spZ.map(z => superRing(z, { xc: spX(z), w: spW(z), b: 0.1, t: spT(z), p: 3.2, under: 0.45, taper: 0.1 }, 40)));
-  addPart(car, pod, body);
-  addPart(car, mirrorX(pod), body);
-
-  // --- floor, bargeboards, diffuser
-  addPart(car, new THREE.BoxGeometry(1.6, 0.025, 2.75), black, 0, 0.055, -0.15);
-  addPart(car, new THREE.BoxGeometry(1.0, 0.025, 0.5), black, 0, 0.055, 1.45);
-  addPart(car, taperedBox(1.0, 0.3, 1.0, 0.03, 0.62), black, 0, 0.05, -1.85);
-  for (let k = -2; k <= 2; k++) addPart(car, new THREE.BoxGeometry(0.01, 0.28, 0.6), black, k * 0.2, 0.06, -1.87);
-  for (const sx of [-1, 1]) {
-    addPart(car, new THREE.BoxGeometry(0.01, 0.3, 0.5), black, sx * 0.66, 0.21, 1.05);
-    addPart(car, new THREE.BoxGeometry(0.01, 0.24, 0.36), black, sx * 0.55, 0.19, 1.2);
-    addPart(car, new THREE.BoxGeometry(0.2, 0.01, 0.14), black, sx * 0.6, 0.44, 0.86, 0, 0, sx * 0.3);   // boomerang
-    addPart(car, new THREE.BoxGeometry(0.01, 0.12, 0.7), black, sx * 0.79, 0.12, -0.3);                   // floor edge fence
-  }
-
-  // --- front wing: main plane plus four flaps that rise and steepen toward the endplates
-  const foil = (le, chord, ang, thick) => {   // aerofoil ring at a station: leading edge (x, y, z), trailing edge raised by ang
-    const d = new THREE.Vector2(-Math.cos(ang), Math.sin(ang)), nrm = new THREE.Vector2(Math.sin(ang), Math.cos(ang));
-    const pts = [];
-    for (let i = 0; i < 24; i++) {
-      const a = (i / 24) * Math.PI * 2, s = (1 - Math.cos(a)) / 2;   // 0 -> 1 -> 0 round the section
-      const t = 5 * thick * (0.2969 * Math.sqrt(s) - 0.126 * s - 0.3516 * s * s + 0.2843 * s ** 3 - 0.1036 * s ** 4) * (i < 12 ? 1 : -1);
-      pts.push(new THREE.Vector3(le.x, le.y + (s * d.y + t * nrm.y) * chord, le.z + (s * d.x + t * nrm.x) * chord));
-    }
-    return pts;
+  const inner = new THREE.MeshStandardMaterial({ color: 0x050506, roughness: 0.7, side: THREE.BackSide });
+  const teal = new THREE.MeshPhysicalMaterial({ color: F1_TEAL, metalness: 0.3, roughness: 0.24, clearcoat: 1 });
+  const ti = new THREE.MeshStandardMaterial({ color: 0x5c4a3a, metalness: 0.85, roughness: 0.35, side: THREE.DoubleSide });   // heat-tinted titanium
+  // vertical plate along a plan line a -> b ({x, s}); pts are [u, y] with u metres along the line
+  const vPlate = (pts, thick, a, b, mat) => {
+    const dx = b.x - a.x, dz = -(b.s - a.s), L = Math.hypot(dx, dz);
+    const g = new THREE.ExtrudeGeometry(new THREE.Shape(pts.map(([u, y]) => new THREE.Vector2(u, y))), { depth: thick, bevelEnabled: false });
+    g.translate(0, 0, -thick / 2).rotateY(Math.atan2(-dz / L, dx / L)).translate(a.x, 0, Z(a.s));
+    return addPart(ref, g, mat);
   };
-  const wingStations = (ax) => {   // leading edges of all five elements at this span position
-    const out = [];
-    const rise = smoothstep(0.5, 0.97, ax), inner = smoothstep(0.22, 0.42, ax);
-    let le = new THREE.Vector3(0, 0.085 + 0.025 * smoothstep(0.25, 0.9, ax), ZN - 0.1 * smoothstep(0.2, 1.0, ax));
-    let ang = 0.05 + 0.08 * smoothstep(0.3, 1, ax), chord = 0.3;
-    out.push({ le: le.clone(), chord, ang });
-    const chords = [0.16, 0.13, 0.12, 0.11];
-    for (let k = 0; k < 4; k++) {
-      const te = le.clone().add(new THREE.Vector3(0, Math.sin(ang) * chord, -Math.cos(ang) * chord));
-      le = te.add(new THREE.Vector3(0, 0.01 + 0.008 * rise, 0.035));
-      ang += (0.13 + 0.07 * rise) * inner;
-      chord = chords[k] * (0.15 + 0.85 * inner);
-      out.push({ le: le.clone(), chord, ang });
-    }
-    return out;
+  // horizontal plate from a plan outline of [x, s] points, bottom at y0
+  const hPlate = (pts, y0, thick, mat) => {
+    const g = new THREE.ExtrudeGeometry(new THREE.Shape(pts.map(([x, s]) => new THREE.Vector2(x, -Z(s)))), { depth: thick, bevelEnabled: false });
+    return addPart(ref, g.rotateX(-Math.PI / 2).translate(0, y0, 0), mat);
   };
-  for (const sx of [-1, 1]) {
-    const xs = [];
-    for (let ax = 0.0; ax <= 0.985; ax += 0.025) xs.push(Math.min(ax, 0.985));
-    for (let k = 0; k < 5; k++) {
-      const span = k === 0 ? xs : xs.filter(ax => ax >= 0.22);
-      const rings = span.map(ax => { const st = wingStations(ax)[k]; st.le.x = sx * ax; return foil(st.le, st.chord, st.ang, k === 0 ? 0.1 : 0.12); });
-      addPart(car, loftGeometry(rings), wingPaint);
-    }
-    // endplate with footplate and a small canard
-    addPart(car, sideExtrude([[ZN, 0.07], [ZN, 0.15], [2.8, 0.27], [2.44, 0.3], [2.4, 0.07]], 0.012, sx * 0.99), black);
-    addPart(car, new THREE.BoxGeometry(0.06, 0.01, 0.5), black, sx * 0.97, 0.072, 2.7);
-    addPart(car, new THREE.BoxGeometry(0.08, 0.008, 0.12), black, sx * 1.03, 0.26, 2.62, 0.2);
-    // nose pylons down to the main plane
-    strut(car, new THREE.Vector3(sx * 0.05, 0.19, 2.62), new THREE.Vector3(sx * 0.09, 0.1, 2.76), 0.012, black);
-  }
-
-  // --- cockpit: halo, driver, mirrors, T-cam
-  const haloR = 0.37, haloZ = 0.1, haloY = 0.86;
-  addPart(car, new THREE.TorusGeometry(haloR, 0.032, 10, 32, Math.PI).rotateX(Math.PI / 2), silver, 0, haloY, haloZ);
-  for (const sx of [-1, 1]) {
-    strut(car, new THREE.Vector3(sx * haloR, haloY, haloZ), new THREE.Vector3(sx * haloR, haloY - 0.02, -0.12), 0.032, silver);
-    strut(car, new THREE.Vector3(sx * haloR, haloY - 0.02, -0.12), new THREE.Vector3(sx * 0.3, 0.62, -0.16), 0.03, silver);
-  }
-  strut(car, new THREE.Vector3(0, haloY, haloZ + haloR), new THREE.Vector3(0, 0.63, 0.82), 0.03, silver);
-  addPart(car, new THREE.SphereGeometry(0.14, 20, 14), new THREE.MeshPhysicalMaterial({ color: 0xf4f6f8, clearcoat: 1, roughness: 0.2 }), 0, 0.7, 0.06);
-  addPart(car, new THREE.SphereGeometry(0.142, 20, 8, Math.PI / 2 - 0.8, 1.6, 1.2, 0.45), MAT.glass, 0, 0.7, 0.06);   // visor
-  for (const sx of [-1, 1]) {
-    addPart(car, new THREE.BoxGeometry(0.17, 0.07, 0.06), silver, sx * 0.63, 0.74, 0.62);
-    addPart(car, new THREE.BoxGeometry(0.15, 0.055, 0.005), new THREE.MeshStandardMaterial({ color: 0x8a96a4, metalness: 1, roughness: 0.1 }), sx * 0.63, 0.74, 0.588);
-    addPart(car, new THREE.BoxGeometry(0.05, 0.02, 0.07), teal, sx * 0.71, 0.785, 0.62);
-    strut(car, new THREE.Vector3(sx * 0.5, 0.6, 0.6), new THREE.Vector3(sx * 0.58, 0.72, 0.62), 0.01, black);
-  }
-  addPart(car, new THREE.BoxGeometry(0.07, 0.05, 0.2), new THREE.MeshStandardMaterial({ color: tcamColor, roughness: 0.4 }), 0, top(-0.42) + 0.015, -0.42);
-  // shark fin and pitot
-  addPart(car, sideExtrude([[-0.45, 0.93], [-1.65, 0.72], [-1.65, 0.5], [-0.9, 0.76]], 0.01), body);
-  strut(car, new THREE.Vector3(0, 0.27, 2.9), new THREE.Vector3(0, 0.27, 3.1), 0.005, black);
-
-  // race number: dark digits straight on the silver nose (transparent decal), white on the rear-wing endplates
-  const nz = 1.1, ny = top(nz) + 0.004, slope = Math.atan2(top(nz + 0.05) - top(nz - 0.05), 0.1);
-  const numMat = new THREE.MeshStandardMaterial({
-    map: boardTexture(String(number), 'rgba(0,0,0,0)', '#26282c', 256), transparent: true, alphaTest: 0.4,
-    roughness: 0.3, metalness: 0.4, polygonOffset: true, polygonOffsetFactor: -2
+  // side profile of [s, y] points extruded across x, centred at x
+  const sPlate = (pts, thick, x, mat) => addPart(ref, sideExtrude(pts.map(([s, y]) => [Z(s), y]), thick, x), mat);
+  // streamlined member from a to b, chord laid along the airflow
+  const member = (a, b, chord, thick, mat = black) => {
+    const d = new THREE.Vector3().subVectors(b, a), len = d.length();
+    const yv = d.clone().normalize(), zv = new THREE.Vector3(0, 0, 1).addScaledVector(yv, -yv.z);
+    if (zv.lengthSq() < 1e-6) zv.set(1, 0, 0);
+    zv.normalize();
+    const xv = new THREE.Vector3().crossVectors(yv, zv);
+    const m = addPart(ref, new THREE.CylinderGeometry(0.5, 0.5, len, 10).scale(thick, 1, chord), mat);
+    m.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(xv, yv, zv));
+    m.position.copy(a).add(b).multiplyScalar(0.5);
+    return m;
+  };
+  // superellipse ring in the plane x = const: centre (zc, yc), half sizes hz, hy
+  const ringYZ = (x, zc, yc, hz, hy, p = 2.5, n = 24) => Array.from({ length: n }, (_, i) => {
+    const a = i / n * Math.PI * 2, c = Math.cos(a), s = Math.sin(a);
+    return new THREE.Vector3(x, yc + hy * Math.sign(s) * Math.abs(s) ** (2 / p), zc + hz * Math.sign(c) * Math.abs(c) ** (2 / p));
   });
-  addPart(car, new THREE.PlaneGeometry(0.42, 0.21), numMat, 0, ny, nz, -Math.PI / 2 - slope).castShadow = false;
-  const plateMat = new THREE.MeshStandardMaterial({ map: boardTexture(String(number), '#0d0e10', '#f4f4f4', 256), roughness: 0.5 });
-  for (const sx of [-1, 1]) addPart(car, new THREE.PlaneGeometry(0.3, 0.15), plateMat, sx * 0.538, 0.7, -2.42, 0, sx * Math.PI / 2);
 
-  // --- rear wing on a single pylon, with a beam wing, movable DRS flap, DRS pod and rain light
-  addPart(car, aerofoil(0.32, 0.1, 1.03), silver, 0, 0.8, -2.36, 0.15);
-  const drsFlap = new THREE.Group();
-  drsFlap.position.set(0, 0.935, -2.63);   // trailing-edge hinge pivot near top of endplate
-  drsFlap.rotation.x = 0.62;               // closed angle (high downforce); opens toward 0.02 when DRS active
-  addPart(drsFlap, aerofoil(0.2, 0.09, 1.03, 0.03), teal, 0, 0, 0.085);
-  car.add(drsFlap);
-  addPart(car, aerofoil(0.18, 0.1, 0.8), black, 0, 0.36, -2.3, 0.3);
-  for (const sx of [-1, 1]) {
-    addPart(car, sideExtrude([[-2.15, 0.4], [-2.15, 0.96], [-2.68, 0.99], [-2.68, 0.36], [-2.4, 0.3]], 0.014, sx * 0.53), black);
-    addPart(car, new THREE.BoxGeometry(0.02, 0.06, 0.5), teal, sx * 0.53, 0.955, -2.42);
-  }
-  strut(car, new THREE.Vector3(0, 0.33, -2.2), new THREE.Vector3(0, 0.8, -2.36), 0.022, black);
-  addPart(car, new THREE.BoxGeometry(0.06, 0.05, 0.1), black, 0, 0.94, -2.5);
-  addPart(car, new THREE.BoxGeometry(0.16, 0.06, 0.03), MAT.tail, 0, 0.27, -2.27);
+  // --- survival cell and nose: one skin from the nose tip to the roll hoop, the cockpit opening cut into it
+  const cT = spline([[-1.06, 0.22], [-1.0, 0.232], [-0.96, 0.241], [-0.8, 0.276], [-0.6, 0.328], [-0.4, 0.384], [-0.2, 0.448], [-0.05, 0.505], [0, 0.522], [0.2, 0.572], [0.375, 0.61], [0.6, 0.622], [1.95, 0.622]]);
+  const cB = spline([[-1.06, 0.135], [-0.96, 0.135], [-0.8, 0.139], [-0.5, 0.149], [-0.2, 0.158], [0, 0.163], [0.2, 0.158], [0.43, 0.12], [0.6, 0.075], [0.8, 0.035], [0.95, 0.018], [1.95, 0.018]]);
+  const cW = spline([[-1.06, 0.0675], [-1.02, 0.092], [-0.96, 0.12], [-0.85, 0.124], [-0.7, 0.127], [-0.5, 0.131], [-0.3, 0.139], [-0.15, 0.151], [0, 0.176], [0.2, 0.192], [0.4, 0.208], [0.6, 0.222], [0.8, 0.234], [0.955, 0.246], [1.05, 0.272], [1.15, 0.3], [1.3, 0.322], [1.5, 0.332], [1.83, 0.332], [1.95, 0.3]]);
+  const cP = spline([[-1.06, 2.3], [-0.5, 2.4], [-0.15, 2.8], [0, 3.5], [0.5, 4], [0.95, 4.5], [1.05, 5.5], [1.85, 5.5], [1.95, 4]]);
+  const cTap = spline([[-1.06, 0.3], [-0.3, 0.28], [-0.1, 0.2], [0, 0.12], [0.5, 0.11], [0.95, 0.1], [1.1, 0.05], [1.95, 0.05]]);
+  const cUnd = spline([[-1.06, 0.05], [0, 0.04], [0.95, 0.02], [1.95, 0]]);
+  const rimY = spline([[0.95, 0.622], [1.06, 0.6], [1.2, 0.585], [1.6, 0.585], [1.75, 0.595], [1.87, 0.622]]);
+  const opening = spline([[0.95, 0.19], [1.12, 0.235], [1.3, 0.262], [1.875, 0.265]]);
+  const cockpitF = s => smoothstep(0.95, 1.01, s) * (1 - smoothstep(1.825, 1.875, s));
+  const NO = 22, NI = 10, FLOOR = 0.3;
+  const chassisRing = s => {
+    let W = cW(s), T = cT(s), B = cB(s);
+    if (s < -1.06) {                                    // rounded nose tip, 50 mm ahead of plane D-D
+      const k = Math.sqrt(Math.max(0, 1 - ((-1.06 - s) / 0.05) ** 2)), yt = 0.178;
+      W = Math.max(W * k, 0.004); T = yt + (T - yt) * Math.max(k, 0.08); B = yt - (yt - B) * Math.max(k, 0.08);
+    }
+    const p = cP(s), tap = cTap(s), und = cUnd(s), f = cockpitF(s), O = opening(s);
+    const Wf = W / (1 - (tap + und) / 2);              // superellipse half-width giving the true maximum W
+    const vAt = a => { const sn = Math.sin(a); return Math.sign(sn) * Math.abs(sn) ** (2 / p); };
+    const xAt = a => { const v = vAt(a); return Wf * Math.abs(Math.cos(a)) ** (2 / p) * (1 - tap * (v + 1) / 2 - und * (1 - v) / 2); };
+    // rim of the cockpit opening: the angle where the outer skin reaches x = O
+    let lo = 0, hi = Math.PI / 2;
+    for (let i = 0; i < 30; i++) { const m = (lo + hi) / 2; if (xAt(m) > O) lo = m; else hi = m; }
+    const ar = Math.max(0.15, f > 0 ? lo : Math.min(lo, 1.0)), vr = vAt(ar);
+    if (f > 0) T = lerp(T, (2 * rimY(s) - B * (1 - vr)) / (1 + vr), f);   // lift the skin so the rim sits at rimY
+    const yc = (T + B) / 2, hh = (T - B) / 2;
+    const half = [];
+    for (let i = 0; i < NO; i++) { const a = -Math.PI / 2 + (ar + Math.PI / 2) * i / (NO - 1); half.push([xAt(a), yc + hh * vAt(a)]); }
+    const [xr, yr] = half[NO - 1];
+    for (let j = 1; j <= NI; j++) {
+      const w = j / NI, a = ar + (Math.PI / 2 - ar) * w;
+      const skin = [xAt(a), yc + hh * vAt(a)];
+      const t = w <= 0.6 ? w / 0.6 : (w - 0.6) / 0.4;
+      const cock = w <= 0.6 ? [xr - 0.012 * Math.sin(t * Math.PI / 2), yr - (yr - FLOOR) * t] : [(xr - 0.012) * (1 - t), FLOOR];
+      half.push([lerp(skin[0], cock[0], f), lerp(skin[1], cock[1], f)]);
+    }
+    half[half.length - 1][0] = 0;
+    const ring = half.map(([x, y]) => new THREE.Vector3(x, y, Z(s)));
+    for (let i = half.length - 2; i > 0; i--) ring.push(new THREE.Vector3(-half[i][0], half[i][1], Z(s)));
+    return ring;
+  };
+  const cs = [-1.11, -1.109, -1.106, -1.1, -1.092, -1.082, -1.07];
+  for (let s = -1.06; s < 1.95; s += 0.02) cs.push(s);
+  cs.push(0.955, 0.97, 0.985, 1.0, 1.84, 1.85, 1.86, 1.87, 1.95);
+  cs.sort((a, b) => a - b);
+  addPart(ref, loftGeometry(cs.filter((s, i) => i === 0 || s - cs[i - 1] > 0.0015).map(chassisRing)), body);
 
-  // --- wheels: 13" black rims, tall sidewalls, brake ducts, double wishbones
-  const style = { rim: MAT.rimDark, spoke: MAT.spokeDark, spokes: 5, rimFrac: 0.5 };
-  const wheels = [];
-  for (const [z, w, tx] of [[WB, 0.305, 0.85], [-WB, 0.405, 0.8]]) {
+  // --- sidepods, engine cover and airbox: one skin from the sidepod inlets to the gearbox
+  const pX   = spline([[1.4, 0.595], [1.55, 0.6], [1.7, 0.597], [1.86, 0.585], [2.0, 0.572], [2.15, 0.552], [2.3, 0.525], [2.5, 0.48], [2.7, 0.425], [2.9, 0.36], [3.1, 0.3], [3.3, 0.245], [3.45, 0.21], [3.6, 0.18], [3.72, 0.16]]);
+  const pH   = spline([[1.4, 0.6], [1.7, 0.599], [1.86, 0.595], [2.0, 0.588], [2.15, 0.578], [2.3, 0.565], [2.5, 0.54], [2.7, 0.51], [2.9, 0.47], [3.1, 0.425], [3.3, 0.375], [3.45, 0.34], [3.6, 0.31], [3.72, 0.29]]);
+  const pYmw = spline([[1.4, 0.4], [1.7, 0.4], [1.86, 0.392], [2.0, 0.385], [2.3, 0.365], [2.7, 0.335], [3.1, 0.295], [3.45, 0.26], [3.72, 0.235]]);
+  const pXc  = spline([[1.4, 0.46], [1.6, 0.47], [1.86, 0.455], [2.0, 0.43], [2.15, 0.39], [2.3, 0.34], [2.5, 0.27], [2.7, 0.2], [2.9, 0.14], [3.1, 0.09], [3.3, 0.05], [3.6, 0.015], [3.72, 0]]);
+  const pXin = spline([[1.4, 0.3], [1.81, 0.3], [1.85, 0.22], [1.9, 0.1], [2.0, 0]]);
+  const pYin = spline([[1.4, 0.25], [1.81, 0.25], [1.85, 0.45], [1.9, 0.55], [2.0, 0.55]]);
+  const pHe  = spline([[1.4, 0.25], [1.81, 0.25], [1.825, 0.62], [1.835, 0.9], [1.845, 0.945], [1.9, 0.948], [2.15, 0.945], [2.3, 0.935], [2.5, 0.91], [2.7, 0.875], [2.9, 0.82], [3.1, 0.745], [3.3, 0.665], [3.45, 0.6], [3.6, 0.53], [3.72, 0.46]]);
+  const pWe  = spline([[1.4, 0.2], [1.81, 0.2], [1.835, 0.17], [1.86, 0.165], [2.15, 0.165], [2.3, 0.162], [2.5, 0.152], [2.7, 0.14], [2.9, 0.125], [3.1, 0.11], [3.3, 0.095], [3.45, 0.085], [3.6, 0.075], [3.72, 0.065]]);
+  const pXf  = spline([[1.4, 0.4], [1.7, 0.38], [2.0, 0.36], [2.3, 0.33], [2.7, 0.28], [3.1, 0.22], [3.45, 0.17], [3.72, 0.14]]);
+  const NB = 6, NF = 12, NT = 44, YB = 0.062;
+  const podHalf = s => {
+    const X = pX(s), H = pH(s), ymw = pYmw(s), xc = pXc(s), xin = pXin(s), yin = pYin(s), He = pHe(s), We = pWe(s), xf = pXf(s);
+    const top = x => {
+      const pod = x >= xc ? ymw + (H - ymw) * f1se((x - xc) / Math.max(X - xc, 1e-3), 3.2)
+                          : yin + (H - yin) * f1se((xc - x) / Math.max(xc - xin, 1e-3), 5);
+      return f1smax(pod, 0.3 + (He - 0.3) * f1se(x / We, 2.4), 0.05);
+    };
+    const half = [];
+    for (let k = 0; k < NB; k++) half.push([xf * k / NB, YB]);
+    for (let k = 0; k < NF; k++) { const ph = (1 - k / NF) * Math.PI / 2; half.push([xf + (X - xf) * Math.cos(ph), ymw - (ymw - YB) * Math.sin(ph)]); }
+    for (let k = 0; k <= NT; k++) { const w = 1 - k / NT, x = X * (0.3 * w + 0.7 * Math.sin(w * Math.PI / 2)); half.push([x, top(x)]); }
+    return half;
+  };
+  const podRing = s => {
+    const half = podHalf(s), ring = half.map(([x, y]) => new THREE.Vector3(x, y, Z(s)));
+    for (let i = half.length - 2; i > 0; i--) ring.push(new THREE.Vector3(-half[i][0], half[i][1], Z(s)));
+    return ring;
+  };
+  const ps = [];
+  for (let s = 1.4; s < 3.72; s += 0.02) ps.push(s);
+  ps.push(1.825, 1.835, 1.845, 1.855, 1.865, 3.72);
+  ps.sort((a, b) => a - b);
+  addPart(ref, loftGeometry(ps.filter((s, i) => i === 0 || s - ps[i - 1] > 0.0015).map(podRing)), body);
+  // sidepod inlets: the pod section above the lower lip, carried forward to an upper lip swept back at 75 deg
+  // (Art. 3.5.4 / 3.5.5); silver outside, black inside
+  {
+    const half = podHalf(1.4), ylo = 0.365, xin = 0.315;
+    const out = half.filter(([x, y]) => x > xin && y > ylo);
+    const ring2 = [];
+    const xl = out[0][0];
+    for (let k = 0; k <= 5; k++) ring2.push([xin + (xl - xin) * k / 5, ylo]);
+    ring2.push(...out.slice(1));
+    const yt = ring2[ring2.length - 1][1];
+    for (let k = 1; k < 5; k++) ring2.push([xin, yt + (ylo - yt) * k / 5]);
     for (const sx of [-1, 1]) {
-      const wh = createWheel(R, w, 0xbdbdbd, style);
-      wh.group.position.set(sx * tx, R, z);
-      addPart(wh.group, new THREE.CylinderGeometry(0.15, 0.17, 0.1, 20).rotateZ(Math.PI / 2), black, -sx * (w / 2 + 0.05), 0, 0);
+      const front = ring2.map(([x, y]) => V(sx * x, y, 1.27 + (x - 0.32) * 0.268 + (0.6 - y) * 0.1));
+      const back = ring2.map(([x, y]) => V(sx * x, y, 1.41));
+      const g = loftGeometry([front, back], { caps: false });
+      addPart(ref, g, body);
+      addPart(ref, g, inner);
+    }
+  }
+  // airbox inlet lip and splitter
+  {
+    const pts = [];
+    for (let i = 0; i <= 48; i++) { const a = i / 48 * Math.PI * 2; pts.push(V(0.118 * Math.cos(a), 0.842 + 0.098 * Math.sin(a), 1.845 - 0.008 * Math.sin(a))); }
+    addPart(ref, new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts, true), 64, 0.011, 8, true), body);
+    addPart(ref, new THREE.BoxGeometry(0.012, 0.19, 0.06), black, 0, 0.842, Z(1.875));
+  }
+  // shark fin on the centre line, no wider than 125 mm (3.5.1b): flat at the roll-hoop height, then its trailing
+  // edge just inside the Art. 3.5.1c line down to the engine cover
+  {
+    const lim = s => 0.65 + 0.3947 * (3.698 - s) - 0.004;
+    const pts = [[2.1, 0.6], [2.1, 0.947], [2.93, 0.947]];
+    for (let s = 2.96; s <= 3.66; s += 0.05) pts.push([s, Math.min(0.947, lim(s))]);
+    pts.push([3.7, 0.5], [3.0, 0.55]);
+    sPlate(pts, 0.008, 0, body);
+  }
+
+  // --- floor: stepped plane 50 mm up, the reference-plane keel with its plank, the T-tray splitter, the diffuser
+  {
+    const edge = [[0.2, 0.95], [0.4, 0.95], [0.55, 0.8], [0.72, 0.78], [0.8, 0.85], [0.8, 2.9], [0.78, 3.05], [0.72, 3.18], [0.62, 3.26], [0.56, 3.36], [0.55, 3.523], [0.2, 3.523]];
+    hPlate([...edge, ...edge.slice().reverse().map(([x, s]) => [-x, s])], 0.05, 0.012, black);
+    const rr = (w, s0, s1, r) => {                     // rounded-front rectangle in plan
+      const pts = [];
+      for (let k = 0; k <= 6; k++) { const a = k / 6 * Math.PI / 2; pts.push([w - r + r * Math.sin(a), s0 + r - r * Math.cos(a)]); }
+      pts.push([w, s1], [-w, s1]);
+      for (let k = 0; k <= 6; k++) { const a = (1 - k / 6) * Math.PI / 2; pts.push([-(w - r + r * Math.sin(a)), s0 + r - r * Math.cos(a)]); }
+      return pts;
+    };
+    hPlate(rr(0.2, 0.43, 3.698, 0.05), 0, 0.062, black);                    // keel on the reference plane
+    hPlate(rr(0.27, 0.43, 0.95, 0.06), 0, 0.012, black);                    // T-tray
+    hPlate(rr(0.15, 0.43, 3.698, 0.05), -0.01, 0.01, new THREE.MeshStandardMaterial({ color: 0x3a2f26, roughness: 0.85 }));   // plank
+    for (const sx of [-1, 1]) {
+      addPart(ref, new THREE.BoxGeometry(0.004, 0.025, 2.0), black, sx * 0.8, 0.074, Z(1.95));   // floor edge lip
+      for (let k = 0; k < 4; k++) addPart(ref, new THREE.BoxGeometry(0.004, 0.06, 0.11), black, sx * (0.71 - k * 0.03), 0.09, Z(3.0 + k * 0.06), 0, sx * 0.5);
+    }
+    // diffuser (Art. 3.7.8): roof rising to 175 mm between 175 mm ahead of and 350 mm behind the rear axle
+    const ramp = (x0, x1, y0) => {
+      const L = Math.hypot(0.525, 0.175 - y0), m = addPart(ref, new THREE.BoxGeometry(x1 - x0, 0.008, L), black, (x0 + x1) / 2, (y0 + 0.175) / 2 + 0.004, Z(3.698 + 0.0875));
+      m.rotation.x = -Math.atan2(0.175 - y0, 0.525);
+    };
+    ramp(-0.2, 0.2, 0.0);
+    for (const sx of [-1, 1]) {
+      ramp(sx > 0 ? 0.2 : -0.525, sx > 0 ? 0.525 : -0.2, 0.05);
+      for (const x of [0.2, 0.33, 0.43]) sPlate([[3.45, 0.012], [4.048, 0.012], [4.048, 0.178], [3.523, 0.055]], 0.005, sx * x, black);
+      sPlate([[3.3, 0.05], [4.048, 0.02], [4.048, 0.198], [3.6, 0.12], [3.3, 0.09]], 0.008, sx * 0.521, black);
+    }
+  }
+
+  // --- bargeboards, pre-bargeboard vanes, sidepod turning vane and boomerang (Art. 3.5.5 / 3.5.6)
+  for (const sx of [-1, 1]) {
+    vPlate([[0, 0.062], [0, 0.18], [0.04, 0.3], [0.44, 0.33], [0.47, 0.062]], 0.006, { x: sx * 0.6, s: 0.78 }, { x: sx * 0.7, s: 1.25 }, black);
+    for (let k = 0; k < 3; k++) {
+      vPlate([[0, 0.012], [0.03, 0.17 + 0.04 * k], [0.3, 0.2 + 0.04 * k], [0.31, 0.012]], 0.005, { x: sx * (0.25 + 0.08 * k), s: 0.47 + 0.04 * k }, { x: sx * (0.3 + 0.08 * k), s: 0.78 + 0.04 * k }, black);
+    }
+    vPlate([[0, 0.07], [0.03, 0.42], [0.1, 0.44], [0.15, 0.07]], 0.006, { x: sx * 0.61, s: 1.2 }, { x: sx * 0.63, s: 1.35 }, black);
+    const boom = [];
+    for (let k = 0; k <= 8; k++) {
+      const t = k / 8, x = sx * (0.42 + 0.3 * t);
+      boom.push(foilRing(V(x, 0.43 - 0.03 * t + 0.02 * Math.sin(t * Math.PI), 1.12 + 0.07 * t), 0.1, 0.12, 0.08, 0.04, 16));
+    }
+    addPart(ref, loftGeometry(boom), black);
+  }
+
+  // --- front wing: FIA centre section, then main plane and four flaps per side, endplates and footplates
+  {
+    const xs = [];
+    for (let x = -0.25; x <= 0.2501; x += 0.02) xs.push(+x.toFixed(4));
+    xs.push(-0.098, 0.098);
+    xs.sort((a, b) => a - b);
+    addPart(ref, loftGeometry(xs.map(x => F1_NEUTRAL.map(([px, pz]) => new THREE.Vector3(x, 0.08665 + pz / 1000, F1_ZF + f1Periph(Math.abs(x)) - (px + 239.36) / 1000)))), fwPaint);
+    // element stack at span ax: main-plane leading edge on the periphery and its underside 77 mm up, each flap
+    // starting over the trailing edge of the one ahead (12 mm overlap, 9 mm slot), all inside the 575 mm deep band;
+    // flap incidences scaled until the top flap's trailing edge reaches yTop - the high inboard humps falling away
+    // toward the endplates
+    const yTop = spline([[0.25, 0.27], [0.28, 0.292], [0.34, 0.286], [0.45, 0.252], [0.6, 0.224], [0.75, 0.206], [0.86, 0.2], [0.93, 0.214]]);
+    const shape = [0.42, 0.68, 0.87, 1.0];
+    const stack = ax => {
+      const c0 = lerp(0.24, 0.235, smoothstep(0.25, 0.4, ax)), a0 = lerp(0.04, 0.09, smoothstep(0.25, 0.45, ax));
+      const y0 = 0.077 - f1FoilLow(c0, a0, 0.09, 0.045) + 0.008 * smoothstep(0.86, 0.93, ax);
+      const tuck = smoothstep(0.252, 0.29, ax);           // flaps roll down into the main plane at their inboard ends
+      const chords = [0.104, 0.096, 0.089, 0.084].map(c => c * lerp(0.8, 1, smoothstep(0.25, 0.4, ax)) * lerp(0.45, 1, tuck));
+      const build = A => {
+        const els = [{ u: 0, y: y0, a: a0, c: c0 }];
+        for (let k = 0; k < 4; k++) {
+          const e = els[k];
+          els.push({ u: e.u + e.c * Math.cos(e.a) - 0.012, y: e.y + e.c * Math.sin(e.a) + 0.009, a: A * shape[k], c: chords[k] });
+        }
+        return els;
+      };
+      let lo = 0, hi = 1.5;
+      const top = lerp(y0 + 0.07, yTop(ax), smoothstep(0.252, 0.29, ax));
+      for (let i = 0; i < 30; i++) { const m = (lo + hi) / 2, e = build(m)[4]; if (e.y + e.c * Math.sin(e.a) > top) hi = m; else lo = m; }
+      return build(lo);
+    };
+    const spanX = [];
+    for (let ax = 0.252; ax < 0.926; ax += 0.012) spanX.push(ax);
+    spanX.push(0.926);
+    for (const sx of [-1, 1]) {
+      for (let k = 0; k < 5; k++) {
+        const rings = spanX.filter(ax => k === 0 || ax > 0.256).map(ax => {
+          const e = stack(ax)[k];
+          return foilRing(new THREE.Vector3(sx * ax, e.y, F1_ZF + f1Periph(ax) - e.u), e.c, e.a, k ? 0.1 : 0.09, k ? 0.05 : 0.045, 28);
+        });
+        addPart(ref, loftGeometry(rings), fwPaint);
+      }
+      // slot-gap separators (Art. 3.3.6): short brackets tying the trailing edges of the upper flaps together
+      for (const ax of [0.4, 0.58, 0.78]) {
+        const els = stack(ax), z0 = F1_ZF + f1Periph(ax);
+        const te = e => new THREE.Vector3(sx * ax, e.y + e.c * Math.sin(e.a) - 0.004, z0 - e.u - e.c * Math.cos(e.a) + 0.012);
+        member(te(els[2]), te(els[4]), 0.016, 0.003, MAT.spokeDark);
+      }
+      // endplate on the 910-950 mm band with its outward curl; footplate and its fence below (Art. 3.3.5)
+      const zf = F1_ZF + 1.039, zr = F1_ZF + 0.464;
+      addPart(ref, sideExtrude([[zf, 0.076], [zf, 0.24], [zf - 0.025, 0.262], [zr + 0.04, 0.268], [zr, 0.255], [zr - 0.004, 0.08]], 0.012, sx * 0.93), black);
+      const curl = addPart(ref, new THREE.BoxGeometry(0.05, 0.006, 0.34), black, sx * 0.952, 0.257, zf - 0.19);
+      curl.rotation.z = -sx * 0.5;
+      hPlate([[sx * 0.9, -1.03], [sx * 0.995, -1.0], [sx * 0.998, -0.5], [sx * 0.9, -0.47]], 0.076, 0.008, black);
+      addPart(ref, new THREE.BoxGeometry(0.005, 0.04, 0.12), black, sx * 0.996, 0.1, Z(-0.98));
+      // strakes under the main plane (Art. 3.3.7): two per side
+      for (const x of [0.56, 0.72]) {
+        const z0 = F1_ZF + f1Periph(x);
+        addPart(ref, sideExtrude([[z0 - 0.03, 0.092], [z0 - 0.2, 0.094], [z0 - 0.2, 0.076], [z0 - 0.05, 0.076]], 0.005, sx * x), black);
+      }
+      // nose pylons: two sections no thicker than 25 mm, 4500 mm2 together at 125-135 mm (Art. 3.3.8)
+      sPlate([[-1.085, 0.152], [-0.972, 0.15], [-0.972, 0.085], [-1.085, 0.106]], 0.02, sx * 0.07, black);
+    }
+  }
+
+  // --- the cape under the nose, down to the Art. 3.4.3 exclusion line, and the nose camera pods (position 2)
+  {
+    const yEx = s => 0.135 - (s + 0.45) * 0.04;
+    for (const sx of [-1, 1]) {
+      sPlate([[-0.56, cB(-0.56) + 0.01], [0.34, cB(0.34) + 0.01], [0.34, yEx(0.34) + 0.004], [-0.45, yEx(-0.45) + 0.004], [-0.56, 0.15]], 0.006, sx * 0.112, black);
+      addPart(ref, new THREE.BoxGeometry(0.03, 0.035, 0.1), black, sx * 0.165, 0.345, Z(-0.33));
+      addPart(ref, new THREE.BoxGeometry(0.045, 0.012, 0.05), black, sx * 0.14, 0.345, Z(-0.33));
+    }
+    const cape = hPlate([[0.112, -0.5], [0.112, 0.34], [-0.112, 0.34], [-0.112, -0.5]], 0, 0.006, black);
+    cape.geometry.translate(0, 0, -Z(-0.08)).rotateX(-0.04).translate(0, yEx(-0.08) + 0.004, Z(-0.08));
+  }
+
+  // --- cockpit: halo, headrest, helmet, steering wheel, mirrors; cameras and antenna
+  {
+    // halo (FIA standard part): front fixing 975 mm ahead of C-C at 640 mm, rear mounting faces at 675 mm
+    const hoop = [[0, 0.995, 0.815], [0.09, 1.02, 0.817], [0.165, 1.075, 0.818], [0.22, 1.15, 0.818], [0.255, 1.25, 0.817], [0.275, 1.37, 0.815], [0.283, 1.5, 0.812], [0.282, 1.62, 0.808], [0.275, 1.72, 0.8], [0.268, 1.79, 0.78], [0.262, 1.84, 0.745], [0.258, 1.875, 0.7], [0.256, 1.893, 0.672]];
+    const pts = [...hoop.slice().reverse().map(([x, s, y]) => V(-x, y, s)), ...hoop.slice(1).map(([x, s, y]) => V(x, y, s))];
+    addPart(ref, new THREE.TubeGeometry(new THREE.CatmullRomCurve3(pts), 96, 0.027, 12, false), haloPaint);
+    const pillar = [[0.635, 0.84, 0.032, 0.075], [0.66, 0.86, 0.031, 0.06], [0.69, 0.885, 0.029, 0.045], [0.73, 0.92, 0.027, 0.035], [0.77, 0.955, 0.027, 0.03], [0.80, 0.982, 0.027, 0.028], [0.825, 1.005, 0.026, 0.026]];
+    addPart(ref, loftGeometry(pillar.map(([y, s, hx, hz]) => Array.from({ length: 20 }, (_, i) => { const a = i / 20 * Math.PI * 2; return V(hx * Math.cos(a), y, s - hz * Math.sin(a)); }))), haloPaint);
+    for (const sx of [-1, 1]) addPart(ref, new THREE.BoxGeometry(0.07, 0.06, 0.08), black, sx * 0.256, 0.645, Z(1.893));
+    addPart(ref, new THREE.CylinderGeometry(0.014, 0.014, 0.04, 10).rotateX(Math.PI / 2), black, 0, 0.7, Z(0.915));   // camera 1, facing the driver
+    // headrest and HANS pads, helmet, steering wheel
+    for (const sx of [-1, 1]) addPart(ref, new THREE.BoxGeometry(0.07, 0.11, 0.36), black, sx * 0.205, 0.6, Z(1.64));
+    addPart(ref, new THREE.BoxGeometry(0.4, 0.13, 0.09), black, 0, 0.62, Z(1.79));
+    const helmet = addPart(ref, new THREE.SphereGeometry(0.135, 28, 18), new THREE.MeshPhysicalMaterial({ color: 0xf2f4f6, roughness: 0.25, clearcoat: 1 }), 0, 0.665, Z(1.57));
+    helmet.scale.set(1, 1.02, 1.1);
+    const visor = addPart(ref, new THREE.SphereGeometry(0.1375, 28, 8, Math.PI / 2 - 0.85, 1.7, 1.15, 0.42), MAT.glass, 0, 0.665, Z(1.57));
+    visor.scale.copy(helmet.scale);
+    const wheelS = addPart(ref, new THREE.BoxGeometry(0.27, 0.13, 0.03), new THREE.MeshStandardMaterial({ color: 0x1a1b1e, roughness: 0.6 }), 0, 0.535, Z(1.2));
+    wheelS.rotation.x = 0.45;
+    // mirrors (Art. 14.3): 150 x 50 mm glass in a teal housing, lower rear inboard corner 680 mm ahead of C-C,
+    // 445 mm out, 610 mm up; rear face at 65 deg to the centre plane
+    for (const sx of [-1, 1]) {
+      const m = new THREE.Group();
+      m.position.set(sx * 0.445, 0.61, Z(1.13));
+      m.rotation.y = sx * 25 * Math.PI / 180;
+      ref.add(m);
+      const rings = [];
+      for (let k = 0; k <= 10; k++) { const t = k / 10; rings.push(ringYZ(sx * 0.16 * t, 0.04, 0.035, 0.04 * (0.85 + 0.15 * Math.sin(t * Math.PI)), 0.035, 3.2, 24)); }
+      addPart(m, loftGeometry(rings), teal);
+      addPart(m, new THREE.PlaneGeometry(0.15, 0.05), new THREE.MeshStandardMaterial({ color: 0xb8c2cc, metalness: 1, roughness: 0.04 }), sx * 0.08, 0.035, -0.0015, 0, Math.PI, 0);
+    }
+    for (const sx of [-1, 1]) {
+      member(V(sx * 0.53, 0.615, 1.1), V(sx * 0.52, 0.58, 1.33), 0.03, 0.01);
+      member(V(sx * 0.46, 0.625, 1.1), V(sx * 0.33, 0.57, 1.12), 0.025, 0.01);
+    }
+    // T-camera on the roll hoop (position 4, within 80 mm of C-C) and the camera beside the airbox (position 3:
+    // 140-300 mm behind C-C, 870 mm up, 120-150 mm out)
+    const camMat = new THREE.MeshStandardMaterial({ color: tcamColor, roughness: 0.45, metalness: 0.2 });
+    addPart(ref, new THREE.BoxGeometry(0.03, 0.06, 0.09), camMat, 0, 0.975, Z(1.96));
+    addPart(ref, new THREE.BoxGeometry(0.26, 0.028, 0.075), camMat, 0, 1.019, Z(1.945));
+    for (const sx of [-1, 1]) addPart(ref, new THREE.CylinderGeometry(0.018, 0.018, 0.09, 12).rotateX(Math.PI / 2), camMat, sx * 0.12, 1.019, Z(1.935));
+    addPart(ref, new THREE.CylinderGeometry(0.028, 0.028, 0.16, 14).rotateX(Math.PI / 2), black, 0.135, 0.87, Z(2.04));
+    addPart(ref, new THREE.CylinderGeometry(0.004, 0.004, 0.17, 6), black, 0, cT(0.06) + 0.085, Z(0.06));   // antenna
+  }
+
+  // --- rear: crash structure with the rain light, tailpipe and wastegates
+  {
+    const cr = [[3.7, 0.1, 0.18, 0.42], [3.9, 0.085, 0.2, 0.395], [4.1, 0.07, 0.22, 0.375], [4.318, 0.06, 0.235, 0.365]];
+    addPart(ref, loftGeometry(cr.map(([s, w, b, t]) => superRing(Z(s), { w, b, t, p: 3.2 }, 24))), black);
+    addPart(ref, new THREE.BoxGeometry(0.118, 0.09, 0.02), MAT.tail, 0, 0.3, Z(4.325));
+    const pipe = addPart(ref, new THREE.CylinderGeometry(0.056, 0.056, 0.26, 24, 1, true), ti, 0, 0.45, Z(3.795));
+    pipe.rotation.x = Math.PI / 2 + 0.05;             // 9850 mm2 bore, 2.9 deg tail-up
+    addPart(ref, new THREE.CircleGeometry(0.05, 20), new THREE.MeshBasicMaterial({ color: 0x050505 }), 0, 0.452, Z(3.85), 0, Math.PI, 0);
+    for (const sx of [-1, 1]) {
+      const wg = addPart(ref, new THREE.CylinderGeometry(0.019, 0.019, 0.2, 12, 1, true), ti, sx * 0.075, 0.39, Z(3.8));
+      wg.rotation.x = Math.PI / 2;
+    }
+  }
+
+  // --- rear wing: main plane and DRS flap between 150 and 500 mm behind the axle, 650-870 mm up (Art. 3.6.3),
+  //     endplates inside the 3.6.7 diagonals with their LED lights, twin pylons, DRS actuator pod
+  const drsFlap = new THREE.Group();
+  {
+    const xs = [];
+    for (let x = -0.505; x <= 0.5051; x += 0.0505) xs.push(x);
+    addPart(ref, loftGeometry(xs.map(x => foilRing(V(x, 0.662, 3.85), 0.235, 0.4255, 0.12, 0.08, 32))), rwPaint);
+    drsFlap.position.copy(V(0, 0.858, 4.184));        // pivot at the flap's trailing edge, within 20 mm of 870 / 500
+    drsFlap.rotation.x = 0.53;
+    drsFlap.userData.keep = true;
+    addPart(drsFlap, loftGeometry(xs.map(x => foilRing(new THREE.Vector3(x, 0, 0.17), 0.17, 0, 0.1, 0.07, 32))), flapPaint);
+    ref.add(drsFlap);
+    // endplates (Art. 3.6.7), 18 mm thick: above 500 mm at 507-525 mm out (the wing may be 1050 mm wide there),
+    // below it stepped in to 401-419 mm (bodywork at 200-500 mm must lie within 840 mm, and beyond 400 mm);
+    // leading edge on the diagonal from the axle line at 370 mm to 190 mm behind it at 870 mm, trailing edges
+    // just inside the diagonal from 550 mm behind at 200 mm to 810 mm behind at 870 mm. Side area beyond 400 mm
+    // between 300 and 870 mm: 338 000 mm2 (at least 280 000)
+    const lead = y => 3.698 + 0.19 * Math.max(0, y - 0.37) / 0.5 + 0.004;
+    const trail = y => 4.505 - 0.388 * (0.868 - y);
+    for (const sx of [-1, 1]) {
+      sPlate([[lead(0.84), 0.84], [lead(0.84) + 0.012, 0.862], [lead(0.84) + 0.03, 0.868], [trail(0.868), 0.868], [trail(0.5), 0.5], [lead(0.5), 0.5]], 0.018, sx * 0.516, black);
+      sPlate([[3.76, 0.2], [3.76, 0.51], [trail(0.51), 0.51], [trail(0.2), 0.2]], 0.018, sx * 0.41, black);
+      hPlate([[sx * 0.401, 3.76], [sx * 0.525, 3.751], [sx * 0.525, trail(0.5)], [sx * 0.401, trail(0.5)]], 0.5, 0.01, black);
+      const led = addPart(ref, new THREE.BoxGeometry(0.018, 0.12, 0.03), MAT.tail, sx * 0.516, 0.76, Z(trail(0.76) - 0.013));
+      led.rotation.x = -Math.atan(0.388);
+      // pylons (Art. 3.6.6): forward of 200 mm behind the axle below 600 mm (3.6.5), 110 mm of chord at 600-650 mm
+      // (4400 mm2 for the pair), that section carried straight up into the main plane
+      sPlate([[3.64, 0.37], [3.72, 0.45], [3.8, 0.54], [3.85, 0.6], [3.85, 0.655], [3.857, 0.664], [3.96, 0.684], [3.96, 0.6], [3.895, 0.6], [3.89, 0.5], [3.87, 0.42], [3.82, 0.37]], 0.02, sx * 0.07, black);
+    }
+    sPlate([[3.87, 0.69], [4.0, 0.722], [4.08, 0.76], [4.1, 0.8], [4.02, 0.81], [3.92, 0.76]], 0.04, 0, black);   // DRS actuator pod
+  }
+
+  // --- suspension: high-mounted front wishbones with pushrods, pullrods at the rear (members faired)
+  for (const sx of [-1, 1]) {
+    const fubj = road(sx * 0.6, 0.535, F1_ZF - 0.01), flbj = road(sx * 0.695, 0.195, F1_ZF + 0.005);
+    member(V(sx * 0.12, 0.455, -0.13), fubj, 0.045, 0.014); member(V(sx * 0.15, 0.555, 0.24), fubj, 0.045, 0.014);
+    member(V(sx * 0.12, 0.2, -0.16), flbj, 0.045, 0.014); member(V(sx * 0.15, 0.18, 0.26), flbj, 0.045, 0.014);
+    member(road(sx * 0.66, 0.215, F1_ZF - 0.04), V(sx * 0.1, 0.535, 0.14), 0.04, 0.018);                 // pushrod
+    member(V(sx * 0.13, 0.43, -0.06), road(sx * 0.615, 0.49, F1_ZF + 0.11), 0.035, 0.014);                // track rod
+    const rubj = road(sx * 0.57, 0.505, F1_ZR - 0.02), rlbj = road(sx * 0.61, 0.17, F1_ZR + 0.01);
+    member(V(sx * 0.18, 0.4, 3.33), rubj, 0.05, 0.014); member(V(sx * 0.14, 0.38, 3.86), rubj, 0.05, 0.014);
+    member(V(sx * 0.16, 0.1, 3.25), rlbj, 0.05, 0.014); member(V(sx * 0.12, 0.1, 3.88), rlbj, 0.05, 0.014);
+    member(road(sx * 0.55, 0.49, F1_ZR + 0.03), V(sx * 0.11, 0.09, 3.55), 0.04, 0.018);                  // pullrod
+    member(V(sx * 0.15, 0.24, 3.9), road(sx * 0.585, 0.33, F1_ZR - 0.14), 0.03, 0.012);                  // toe link
+    member(V(sx * 0.12, 0.225, 3.698), road(sx * 0.555, 0.335, F1_ZR), 0.07, 0.07, MAT.spokeDark);       // driveshaft
+  }
+
+  mergeByMaterial(ref);
+
+  // --- wheels: front pair first (the steering code relies on it)
+  const wheels = [];
+  for (const [z, front, tx] of [[F1_ZF, true, 0.8125], [F1_ZR, false, 0.77]]) {
+    for (const sx of [-1, 1]) {
+      const wh = createF1Wheel(front, sx, 0xf6d21b);
+      wh.group.position.set(sx * tx, 0.335, z);
       car.add(wh.group);
       wheels.push(wh);
-      const hub = sx * (tx - w / 2 - 0.08), fr = z > 0;
-      const yU = fr ? 0.5 : 0.46, yL = fr ? 0.2 : 0.18, inX = sx * (fr ? 0.16 : 0.12);
-      for (const dz of [-0.2, 0.2]) {
-        strut(car, new THREE.Vector3(inX, yU + 0.04, z + dz), new THREE.Vector3(hub, yU, z), 0.014, black);
-        strut(car, new THREE.Vector3(inX, yL, z + dz), new THREE.Vector3(hub, yL, z), 0.014, black);
-      }
-      strut(car, new THREE.Vector3(hub, fr ? yL : yU, z), new THREE.Vector3(inX, fr ? 0.56 : 0.2, z + (fr ? -0.1 : 0.1)), 0.012, black);   // push / pull rod
     }
   }
 
   car.userData = {
     wheels,
-    drsFlap,
-    dustPoints: [new THREE.Vector3(-0.8, 0.12, -2.15), new THREE.Vector3(0.8, 0.12, -2.15)],
-    vortexPoints: [new THREE.Vector3(-0.53, 0.99, -2.68), new THREE.Vector3(0.53, 0.99, -2.68)],
-    onboard: new THREE.Vector3(0, 1.16, -0.42)  // T-cam: halo, nose and front wheels in view
+    drsFlap, drsClosed: 0.53, drsOpen: 0.0,                      // flap incidence: 12 mm slot closed, 79 mm open
+    dustPoints: [new THREE.Vector3(-0.77, 0.06, F1_ZR - 0.35), new THREE.Vector3(0.77, 0.06, F1_ZR - 0.35)],
+    vortexPoints: [toRoad(-0.525, 0.868, 4.505), toRoad(0.525, 0.868, 4.505)],    // rear-wing endplate tips
+    onboard: toRoad(0, 1.06, 1.93)                               // the T-camera on top of the roll hoop
   };
   return splitBody(car);
 }
@@ -1934,7 +2420,7 @@ function stepPhysics(dt) {
 // Cars are CAR_LEN x CAR_W boxes in (track distance, lateral) space. An overlap is undone along its shallower axis:
 // mostly alongside -> both are pushed apart sideways (racing side by side); nose to tail -> the car behind is held
 // back and can't go faster than the one ahead.
-const CAR_LEN = 5.6, CAR_W = 2.3;   // bodies are ~5.4 x 2.05 m including wings and wheels, plus a little air
+const CAR_LEN = 5.9, CAR_W = 2.3;   // F1 cars 5.70 x 2.00 m, hypercars 5.10 x 2.00 m with wings and wheels, plus a little air
 function resolveCollisions() {
   for (let pass = 0; pass < 3; pass++) {               // repeat so a push into a third car gets resolved too
     for (let a = 0; a < racers.length; a++) {
@@ -1986,10 +2472,10 @@ function placeCars(dt) {
     // front wheels steer to the curvature of the path (bicycle model)
     const steer = Math.atan(ud.wheelbase * r.curv);
     for (const w of ud.wheels.slice(0, 2)) w.group.rotation.y += (steer - w.group.rotation.y) * ease;
-    // F1 rear-wing DRS flap actuator (~0.18 s open/close)
+    // F1 rear-wing DRS flap actuator (~0.18 s open/close), between the car's closed and open flap angles
     if (ud.drsFlap) {
       r.drsPos += ((r.drs ? 1 : 0) - r.drsPos) * (1 - Math.exp(-16 * (dt || 0.016)));
-      ud.drsFlap.rotation.x = lerp(0.62, 0.02, r.drsPos);
+      ud.drsFlap.rotation.x = lerp(ud.drsClosed, ud.drsOpen, r.drsPos);
     }
     r.car.updateMatrixWorld();
     for (const w of r.car.userData.wheels) w.spin.rotation.x += (r.speed * dt) / w.r;
