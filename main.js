@@ -420,7 +420,8 @@ function createTrack() {
     group.add(sh);
   }
 
-  // Armco guardrails + posts (adaptive offset follows tight inner apexes cleanly)
+  // Armco guardrails + posts (adaptive offset follows tight inner apexes cleanly). None on the drivers' right from
+  // the Bus Stop exit to where the pit exit rejoins on the way down to Eau Rouge: the pit complex's walls (3d) are there.
   const railMat = new THREE.MeshStandardMaterial({ color: 0xc9ccd1, metalness: 0.85, roughness: 0.32, side: THREE.DoubleSide });
   const postGeo = new THREE.BoxGeometry(0.12, 0.9, 0.12);
   const postMat = new THREE.MeshStandardMaterial({ color: 0x8a8d92, metalness: 0.6, roughness: 0.5 });
@@ -428,14 +429,16 @@ function createTrack() {
   const posts = new THREE.InstancedMesh(postGeo, postMat, Math.ceil(N / POST_STEP) * 2);
   let pi = 0;
   const m = new THREE.Matrix4();
+  const railHere = (side, i) => side > 0 || (samples[i].dist < TRACK_LEN - 232 && samples[i].dist > 660);
   for (const side of [-1, 1]) {
     const offFn = i => side * railOff(side, i);
     for (const [h0, h1] of [[0.12, 0.42], [0.5, 0.8]]) {
-      const rail = new THREE.Mesh(buildStrip({ edge: wallEdge(offFn, h0 - 0.35, h1 - 0.35) }), railMat);
+      const rail = new THREE.Mesh(buildStrip({ edge: wallEdge(offFn, h0 - 0.35, h1 - 0.35), filter: i => railHere(side, i) }), railMat);
       rail.castShadow = rail.receiveShadow = true;
       group.add(rail);
     }
     for (let i = 0; i < N; i += POST_STEP) {
+      if (!railHere(side, i)) continue;
       const s = samples[i];
       const off = side * railOff(side, i);
       const p = s.p.clone().addScaledVector(s.x, off - side * 0.1);
@@ -572,6 +575,425 @@ function inDrsZone(dist) {
   }
 }
 
+/* ---------- 3d. Pit lane, pit wall and F1 pit building (Spa's real layout) ---------- */
+// Surveyed, not guessed: OpenStreetMap's pit lane (way 323851541) and its walls, and the "Stand F1" footprint of the
+// Walloon PICC survey, fitted onto this centreline (2.3 deg, scale 1.0008, 0.3 m median residual). Track coordinates:
+// a = metres along the lap from the start line (negative before it), l = metres to the drivers' left. The pits are on
+// the drivers' right (l < 0), in the V between the straight and the run down from La Source:
+//  - pit entry: splits off to the right 225 m before the line, at the exit of the Bus Stop, and runs between two
+//    walls 6-7 m apart, 20-31 m right of the centreline, until it opens into the pit lane
+//  - pit wall: 0.5 m of concrete centred 9.7 m right of the centreline, behind 3 m of grass, 1.3 m high with 2.4 m
+//    glazed debris panels on steel posts; behind it a 2.3 m platform carries the team stands
+//  - pit lane: 14.3 m from the platform kerb to the garage doors: a 6.3 m fast lane, the red-and-white divider,
+//    then the working lane with each team's pit box
+//  - pit building: 297.5 m long with 36 garages (12 x 3) under two floors that overhang the doors by 1.2 m, and by
+//    4.1 m along the middle 83 m; stair towers behind; 12.8 m high, each garage level, so it steps up the 5 % climb
+//  - pit exit: curves inside La Source between walls and runs down beside the track, rejoining it 548 m after the line
+const PIT = (() => {
+  const pl = pts => a => {                                  // piecewise-linear [a, l] line
+    if (a <= pts[0][0]) return pts[0][1];
+    for (let k = 1; k < pts.length; k++) {
+      if (a <= pts[k][0]) { const [a0, l0] = pts[k - 1], [a1, l1] = pts[k]; return l0 + (l1 - l0) * (a - a0) / (a1 - a0); }
+    }
+    return pts[pts.length - 1][1];
+  };
+  const P = {
+    entry: pl([[-225.3, 0.64], [-214, -1.9], [-204.9, -3.51], [-199.5, -8.21], [-196.7, -11.06], [-194.5, -14.07],
+      [-192.4, -16.43], [-191, -17.86], [-189.2, -19.03], [-187.8, -20.63], [-185.3, -21.69], [-184.3, -22.51],
+      [-182.2, -23.49], [-179.9, -23.96]]),                                        // pit entry's driving line
+    // walls by their centre lines: the entry's inner wall, which becomes the pit wall, and the entry's outer wall
+    inner: pl([[-181, -20.3], [-180, -21], [-177, -21.3], [-175, -21.4], [-167, -21.8], [-148, -23.1], [-117, -23.6],
+      [-84, -23.7], [-75, -23], [-26, -12.1], [-15.2, -9.7], [127.3, -9.71], [372.7, -8.95]]),
+    outer: pl([[-188, -24.2], [-186, -25.2], [-183, -26.6], [-180, -27.4], [-178, -28.1], [-175, -28.1], [-168, -28.7],
+      [-137, -29.8], [-96, -30.9], [-76, -29.7], [-58, -26.7], [-38, -21.8]]),
+    kerb: pl([[-26, -12.35], [127.1, -11.96], [325.7, -12.78], [333, -14.49]]),    // platform kerb, then the exit's inner wall face
+    exitOuter: pl([[278.4, -25.69], [305.1, -18.96], [312.6, -18.72], [323.2, -18.77], [328.9, -19.52], [333.2, -21.62]]),
+    merge: pl([[453.3, -17.16], [458.6, -12.45], [465.3, -9.34], [474.3, -7.99], [483.8, -7.31], [497.7, -6.67],
+      [512.7, -6.7], [527.8, -6.04], [548.3, -1.9]]),                              // pit exit's driving line after La Source
+    mergeOuter: pl([[456.4, -19], [461.4, -16.46], [464.7, -15.89], [522.4, -13.97], [542, -13.36], [562, -13.1],
+      [576.6, -12.54], [599.3, -12.57], [622.2, -12.71], [635.3, -13.22], [649.8, -15.18], [660.3, -15.55]]),
+    // scene x, z: La Source's inner wall on from the pit wall (a = 372.7), and the pit exit's line inside the hairpin
+    apex: [[-424.41, -998.05], [-425.56, -1001.04], [-424.7, -1003.76], [-422.86, -1005.82], [-419.58, -1006.69],
+      [-417.01, -1006.25], [-393.03, -996.89]],
+    hairpin: [[-395.6, -973.11], [-394.26, -977.36], [-391.77, -981.5], [-387.73, -984.9]],
+    garage: -26.8, A0: -24.9, A1: 272.6, BAYS: 36,
+    // team colours in championship order, champions nearest the start line; garages 31-36 are spare
+    teams: [0x00d2be, 0xc8000f, 0x1b2f7a, 0xffd200, 0xc6cacd, 0xff8000, 0xf28cbf, 0x8e1020, 0x2156a8, 0xf3f4f5]
+  };
+  P.BAY = (P.A1 - P.A0) / P.BAYS;
+  P.teamAt = k => P.A0 + (3 * k + 1.5) * P.BAY;                                    // middle of team k's three garages
+  // paved edges: entry and pit lane (a = -207 .. 333), and the run beside the track after La Source (456 .. 660.3)
+  P.left = a => a < -181 ? Math.min(P.entry(a) + 3.15, -6.6) : a < -26 ? P.inner(a) - 0.25 : P.kerb(a);
+  P.right = a => a < -181 ? Math.min(P.entry(a) - 3.15, P.left(a)) : a <= -38 ? P.outer(a) + 0.25
+    : a < P.A0 ? lerp(P.outer(-38) + 0.25, P.garage, (a + 38) / (P.A0 + 38)) : a <= 278.4 ? P.garage : P.exitOuter(a) + 0.25;
+  P.left2 = a => a < 548.3 ? Math.min(P.merge(a) + 3.3, -6.6) : -6.6;
+  P.right2 = a => P.mergeOuter(a) + 0.25;
+  return P;
+})();
+
+// Track coordinates of a point against one stretch of the lap only (a0 < a1, metres from the start line), where
+// nearestTrack could pick another stretch: { a, l, y, d } from the nearest centreline sample in it
+function legCoords(x, z, a0, a1) {
+  const ds = TRACK_LEN / N, i0 = Math.round(a0 / ds), n = Math.round((a1 - a0) / ds);
+  const at = k => samples[(((i0 + k) % N) + N) % N];
+  let best = Infinity, bk = 0;
+  const test = k => { const p = at(k).p, d = (p.x - x) ** 2 + (p.z - z) ** 2; if (d < best) { best = d; bk = k; } };
+  for (let k = 0; k <= n; k += 6) test(k);
+  for (let k = Math.max(0, bk - 6), k1 = Math.min(n, bk + 6); k <= k1; k++) test(k);
+  const s = at(bk), dx = x - s.p.x, dz = z - s.p.z;
+  return { a: (i0 + bk) * ds + (dx * s.t.x + dz * s.t.z) / Math.hypot(s.t.x, s.t.z), l: dx * s.x.x + dz * s.x.z, y: s.p.y, d: Math.sqrt(best) };
+}
+
+// Flat-shaded quads gathered into one mesh per material, with vertex colours and uvs (world-planar unless given)
+function quadSink(uvScale = 1) {
+  const pos = [], nrm = [], col = [], uvs = [], e1 = new THREE.Vector3(), e2 = new THREE.Vector3(), n = new THREE.Vector3();
+  const TRI = [0, 1, 2, 0, 2, 3];
+  return {
+    // corners a b c d counter-clockwise seen from the front; uv: [ua, va, ub, vb, uc, vc, ud, vd]
+    quad(a, b, c, d, color, uv = null) {
+      n.crossVectors(e1.subVectors(b, a), e2.subVectors(c, a));
+      if (n.lengthSq() < 1e-12) n.crossVectors(e1.subVectors(c, a), e2.subVectors(d, a));
+      if (n.lengthSq() < 1e-12) return;                                           // zero-width strip
+      n.normalize();
+      const v = [a, b, c, d];
+      for (const k of TRI) {
+        pos.push(v[k].x, v[k].y, v[k].z); nrm.push(n.x, n.y, n.z); col.push(color.r, color.g, color.b);
+        uvs.push(uv ? uv[2 * k] : v[k].x * uvScale, uv ? uv[2 * k + 1] : v[k].z * uvScale);
+      }
+    },
+    mesh(material, shadows = true) {
+      const g = new THREE.BufferGeometry();
+      g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+      g.setAttribute('normal', new THREE.Float32BufferAttribute(nrm, 3));
+      g.setAttribute('color', new THREE.Float32BufferAttribute(col, 3));
+      g.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
+      const m = new THREE.Mesh(g, material);
+      m.castShadow = shadows; m.receiveShadow = true;
+      return m;
+    }
+  };
+}
+
+// Stations every ds metres along the track: { a, p, x }, x the horizontal unit vector to the drivers' left
+function trackStations(a0, a1, ds) {
+  const n = Math.max(1, Math.ceil((a1 - a0) / ds)), out = [];
+  for (let k = 0; k <= n; k++) { const a = a0 + (a1 - a0) * k / n, f = frameAt(a); out.push({ a, p: f.p, x: f.x }); }
+  return out;
+}
+
+// Sweep a cross-section [[l, h], ...] (l to the left of each station, h above it) along stations. List it clockwise
+// in (l, h), so faces point to the right of the listing direction; cols colours each segment (or all of them), and
+// caps closes the ends of a four-point section.
+function sweep(sink, stations, section, cols, caps = false) {
+  const colAt = j => Array.isArray(cols) ? cols[Math.min(j, cols.length - 1)] : cols;
+  let prev = null;
+  stations.forEach((st, k) => {
+    const pts = section(st).map(([l, h]) => new THREE.Vector3(st.p.x + st.x.x * l, st.p.y + h, st.p.z + st.x.z * l));
+    if (prev) for (let j = 0; j + 1 < pts.length; j++) sink.quad(prev[j], pts[j], pts[j + 1], prev[j + 1], colAt(j));
+    if (caps && pts.length === 4 && k === 0) sink.quad(pts[0], pts[1], pts[2], pts[3], colAt(0));
+    if (caps && pts.length === 4 && k === stations.length - 1) sink.quad(pts[3], pts[2], pts[1], pts[0], colAt(0));
+    prev = pts;
+  });
+}
+
+// Level box from a0 to a1 along the track and l0 to l1 across it (l0 < l1), absolute heights y0 to y1. faces colours
+// the sides { f: +l, b: -l, t: top, u: underside, s: a0 end, e: a1 end }; missing ones are left open. uv.f and uv.b
+// map the front and back faces: [u at a0, u at a1, v at y0, v at y1].
+function trackBox(sink, a0, a1, l0, l1, y0, y1, faces, uv = {}, f0 = frameAt(a0), f1 = frameAt(a1)) {
+  const V = (f, l, y) => new THREE.Vector3(f.p.x + f.x.x * l, y, f.p.z + f.x.z * l);
+  const A = V(f0, l0, y0), B = V(f0, l0, y1), C = V(f0, l1, y1), D = V(f0, l1, y0);
+  const E = V(f1, l0, y0), F = V(f1, l0, y1), G = V(f1, l1, y1), H = V(f1, l1, y0);
+  const f = uv.f, b = uv.b;
+  if (faces.f) sink.quad(D, C, G, H, faces.f, f && [f[0], f[2], f[0], f[3], f[1], f[3], f[1], f[2]]);
+  if (faces.b) sink.quad(A, E, F, B, faces.b, b && [b[0], b[2], b[1], b[2], b[1], b[3], b[0], b[3]]);
+  if (faces.t) sink.quad(B, F, G, C, faces.t);
+  if (faces.u) sink.quad(A, D, H, E, faces.u);
+  if (faces.s) sink.quad(A, B, C, D, faces.s);
+  if (faces.e) sink.quad(E, H, G, F, faces.e);
+}
+
+// Garage fronts and glazing for the whole building, one 112 px column per garage (12.8 m tall). Garage i is drawn
+// from the right, as the pit lane sees it; garages 31-36, which no team uses, have their shutters down.
+function pitFacadeTexture() {
+  const BW = 112, H = 448, M = H / 12.8, W = BW * PIT.BAYS, rnd = seededRandom(1950);
+  const cc = document.createElement('canvas');
+  cc.width = W; cc.height = H;
+  const g = cc.getContext('2d', { willReadFrequently: true });   // a CPU canvas: drawn here, uploaded once as is
+  const rect = (x, h0, w, h1, fill) => { g.fillStyle = fill; g.fillRect(x, H - h1 * M, w, (h1 - h0) * M); };   // h0..h1: metres above the floor
+  const glazing = (x0, h0, h1) => {
+    const grad = g.createLinearGradient(0, H - h1 * M, 0, H - h0 * M);
+    grad.addColorStop(0, '#8aa2b4'); grad.addColorStop(0.55, '#4b6273'); grad.addColorStop(1, '#2b3946');
+    g.fillStyle = grad; g.fillRect(x0, H - h1 * M, BW, (h1 - h0) * M);
+    for (let k = 0; k < 6; k++) {
+      if (rnd() < 0.12) rect(x0 + k * BW / 6 + 2, h0 + 0.3, BW / 6 - 4, h1 - 0.5, 'rgba(240,214,160,0.4)');   // lit office
+      rect(x0 + k * BW / 6 - 1, h0, 2.5, h1, '#1b2129');                                                      // mullion
+    }
+    rect(x0, h0 + (h1 - h0) * 0.32, BW, h0 + (h1 - h0) * 0.32 + 0.05, '#1b2129');                            // transom
+  };
+  for (let i = 0; i < PIT.BAYS; i++) {
+    const x0 = (PIT.BAYS - 1 - i) * BW, team = i < 30 ? '#' + new THREE.Color(PIT.teams[Math.floor(i / 3)]).getHexString() : null;
+    const pil = 0.75 * BW / PIT.BAY, dx = x0 + pil, dw = BW - 2 * pil;
+    rect(x0, 0, BW, 4.3, '#c9c5bd');                                               // blockwork pillars
+    for (let h = 0.2; h < 4.3; h += 0.2) rect(x0, h, BW, h + 0.014, '#aaa59c');
+    if (team) {                                                                    // open door onto a lit garage
+      rect(dx, 0, dw, 4.3, '#55595f');
+      rect(dx + 3, 0.55, dw - 6, 3.1, team);                                       // team panels on the back wall
+      rect(dx + 3, 0.55, dw - 6, 3.1, 'rgba(0,0,0,0.42)');
+      rect(dx, 3.5, dw, 3.68, '#fff7e4');                                           // strip lights
+      rect(dx, 0, dw, 0.5, '#c3c6ca');                                              // epoxy floor
+      rect(dx, 0, 3, 4.3, 'rgba(0,0,0,0.35)'); rect(dx + dw - 3, 0, 3, 4.3, 'rgba(0,0,0,0.35)');
+    } else {                                                                       // shutter down
+      rect(dx, 0, dw, 4.3, '#aab0b6');
+      for (let h = 0.1; h < 4.3; h += 0.12) rect(dx, h, dw, h + 0.025, '#8e949b');
+    }
+    rect(x0, 4.3, BW, 4.8, '#2a2e35');                                             // steel lintel
+    if (team) rect(x0, 4.47, BW, 4.63, team);
+    rect(x0, 4.8, BW, 5.3, '#3b4048');                                             // first-floor slab
+    glazing(x0, 5.3, 8.3);
+    rect(x0, 8.3, BW, 8.8, '#3b4048');                                             // second-floor slab
+    glazing(x0, 8.8, 12.1);
+    rect(x0, 12.1, BW, 12.8, '#d5d8db');                                           // parapet
+  }
+  const map = new THREE.CanvasTexture(cc);
+  map.colorSpace = THREE.SRGBColorSpace;
+  map.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  return map;
+}
+
+{
+  const P = PIT, group = new THREE.Group(), C = hex => new THREE.Color(hex), WHITE = C(0xffffff);
+  const all = c => ({ f: c, b: c, t: c, u: c, s: c, e: c });
+  const at = (a, l) => { const f = frameAt(a); return new THREE.Vector3(f.p.x + f.x.x * l, f.p.y, f.p.z + f.x.z * l); };
+  const mid = a => (P.left(a) + P.right(a)) / 2, mid2 = a => (P.left2(a) + P.right2(a)) / 2;
+
+  // pit exit inside La Source: a smooth line from the end of the pit lane (a = 333) to the run beside the track (456)
+  const start = at(333, mid(333)), end = at(456, mid2(456));
+  const ctrl = [at(329, mid(329)), start, ...P.hairpin.map(([x, z]) => new THREE.Vector3(x, 0, z)), end, at(460, mid2(460))]
+    .map(v => new THREE.Vector3(v.x, 0, v.z));
+  const line = new THREE.CatmullRomCurve3(ctrl, false, 'centripetal'), K = ctrl.length - 1;
+  const hw0 = (P.left(333) - P.right(333)) / 2, hw1 = (P.left2(456) - P.right2(456)) / 2;
+  const hairpin = [];
+  for (let k = 0, len = 0; k <= 140; k++) {
+    const p = line.getPoint((1 + (K - 2) * k / 140) / K);
+    if (k) len += p.distanceTo(hairpin[k - 1].p);
+    hairpin.push({ p, len });
+  }
+  const total = hairpin[140].len;
+  hairpin.forEach((st, k) => {
+    const t = st.len / total, ahead = hairpin[Math.min(k + 1, 140)].p, behind = hairpin[Math.max(k - 1, 0)].p;
+    st.x = new THREE.Vector3().crossVectors(UP, ahead.clone().sub(behind)).normalize();
+    st.p.y = lerp(start.y, end.y, t);
+    st.hw = lerp(hw0, hw1, t);
+  });
+  P.hairpinPts = hairpin.map(st => st.p);
+  // the ground the complex levels (see pitPad), and the middle of the paddock
+  const box = [Infinity, -Infinity, Infinity, -Infinity];
+  const grow = (x, z, r = 0) => {
+    box[0] = Math.min(box[0], x - r); box[1] = Math.max(box[1], x + r); box[2] = Math.min(box[2], z - r); box[3] = Math.max(box[3], z + r);
+  };
+  for (let a = -254; a <= 367; a += 4) { const f = frameAt(a); for (const l of [-98, 16]) grow(f.p.x + f.x.x * l, f.p.z + f.x.z * l); }
+  for (const p of P.hairpinPts) grow(p.x, p.z, 30);
+  P.padBox = box;
+  P.centre = frameAt(200).p;
+
+  const asphalt = quadSink(0.2), paint = quadSink(), conc = quadSink(), steel = quadSink(), glass = quadSink(),
+        body = quadSink(), doors = quadSink(), glazed = quadSink(), stands = quadSink(), screens = quadSink();
+  const cWhite = C(0xeeeeea), cConc = C(0xa9a7a2), cTop = C(0xbab8b2), cDeck = C(0x6e6862), cKerb = C(0xbdbbb5);
+  const cSteel = C(0x5c636b), cGraph = C(0x24272c), cSeat = C(0x0e0f11), cRed = C(0xc8102e), cYellow = C(0xf2c200);
+  const plainWall = [cConc, cTop, cConc], pitSide = [cConc, cTop, cWhite];       // right, top, left face colours
+  const wall = (lc, h) => [[lc - 0.25, -1.5], [lc - 0.25, h], [lc + 0.25, h], [lc + 0.25, -1.5]];
+  const slab = (r, l) => [[r, -1.2], [r, 0.005], [l, 0.005], [l, -1.2]];         // pavement with skirts
+
+  // pavement: entry and pit lane, the exit inside La Source and beside the track, and the paddock road behind the
+  // building, which stops 29 m short of the run down from La Source (lower than the paddock at this end), on a
+  // retaining edge
+  sweep(asphalt, trackStations(-207, 333, 1), st => slab(P.right(st.a), P.left(st.a)), WHITE);
+  sweep(asphalt, hairpin, st => slab(-st.hw, st.hw), WHITE);
+  sweep(asphalt, trackStations(456, 660.3, 1), st => slab(P.right2(st.a), P.left2(st.a)), WHITE);
+  const apron = a => a < P.A0 + 7 * P.BAY ? -47 : a <= P.A1 ? -49 : a <= 278.4 ? P.garage : P.exitOuter(a) - 0.25;
+  const paddock = trackStations(P.A0, 300, 1).map(st => {
+    let lo = -72;
+    while (lo < -49 && legCoords(st.p.x + st.x.x * lo, st.p.z + st.x.z * lo, 400, 700).d < 29) lo += 0.5;
+    return { ...st, lo };
+  });
+  sweep(asphalt, paddock, st => slab(st.lo, apron(st.a)), WHITE);
+  sweep(conc, paddock, st => [[st.lo - 0.3, -4], [st.lo - 0.3, 0.15], [st.lo, 0.15], [st.lo, -4]], plainWall, true);
+
+  // walls: the entry's inner wall becoming the pit wall and running on to La Source, where its apex wall takes over
+  sweep(conc, trackStations(-181, 372.7, 1), st => wall(P.inner(st.a), 1.3), pitSide, true);
+  const apexLine = new THREE.CatmullRomCurve3([at(372.7, P.inner(372.7)), ...P.apex.map(([x, z]) => new THREE.Vector3(x, 0, z))]
+    .map(v => new THREE.Vector3(v.x, 0, v.z)), false, 'centripetal');
+  const apex = apexLine.getSpacedPoints(90).map((p, k, arr) => ({
+    p: new THREE.Vector3(p.x, nearestTrack(p.x, p.z, true).y, p.z),
+    x: new THREE.Vector3().crossVectors(UP, arr[Math.min(k + 1, 90)].clone().sub(arr[Math.max(k - 1, 0)])).normalize()
+  }));
+  sweep(conc, apex, () => wall(0, 1.3), pitSide, true);
+  sweep(conc, trackStations(-188, -38, 1), st => wall(P.outer(st.a), 1.1), plainWall, true);       // entry's outer wall
+  sweep(conc, trackStations(325.7, 333, 0.5), st => wall(P.kerb(st.a) + 0.25, 1.1), plainWall, true);
+  sweep(conc, trackStations(278.4, 333, 1), st => wall(P.exitOuter(st.a), 1.1), plainWall, true);
+  sweep(conc, hairpin, st => wall(st.hw + 0.25, 1.1), plainWall);
+  sweep(conc, hairpin, st => wall(-st.hw - 0.25, 1.1), plainWall);
+  sweep(conc, trackStations(456.4, 660.3, 1), st => wall(P.mergeOuter(st.a), 1.1), plainWall, true);
+  // impact cushion on the nose of the entry's inner wall, on the side of the cars peeling off the track
+  sweep(stands, trackStations(-184, -181, 0.5), st => { const L = P.left(st.a); return [[L, -0.3], [L, 1], [L + 1, 1], [L + 1, -0.3]]; },
+    cYellow, true);
+
+  // the team platform behind the pit wall, its glazed debris panels, posts and top rail
+  sweep(conc, trackStations(-26, 325.7, 1), st => {
+    const k = P.kerb(st.a), w = P.inner(st.a) - 0.25;
+    return [[k, -0.05], [k, 0.2], [w, 0.2], [w, -0.05]];
+  }, [cKerb, cDeck, cDeck], true);
+  sweep(glass, trackStations(-20, 325.7, 2), st => [[P.inner(st.a) - 0.1, 1.3], [P.inner(st.a) - 0.1, 3.7]], WHITE);
+  sweep(steel, trackStations(-20, 325.7, 2), st => {
+    const lc = P.inner(st.a);
+    return [[lc - 0.2, 3.7], [lc - 0.2, 3.8], [lc - 0.02, 3.8], [lc - 0.02, 3.7], [lc - 0.2, 3.7]];
+  }, cSteel);
+  for (let a = -18; a <= 325; a += 3) {
+    const lc = P.inner(a), y = frameAt(a).p.y;
+    trackBox(steel, a - 0.06, a + 0.06, lc - 0.2, lc - 0.04, y + 1.3, y + 3.8, all(cSteel));
+  }
+
+  // markings: fast-lane line, red divider, the pit-lane speed limit lines, each team's pit box, the pit exit line
+  const stripe = (a0, a1, edge, w, c) => sweep(paint, trackStations(a0, a1, 2), st => [[edge(st.a) - w, 0.016], [edge(st.a), 0.016]], c);
+  const across = (a, w, r, l, c) => sweep(paint, trackStations(a, a + w, w), () => [[r, 0.016], [l, 0.016]], c);
+  stripe(-15, 300, a => P.kerb(a) - 0.6, 0.12, cWhite);
+  const divider = a => P.kerb(a) - 6.3;
+  stripe(-20, 278, divider, 0.12, cWhite);
+  stripe(-20, 278, a => divider(a) - 0.12, 0.96, cRed);
+  stripe(-20, 278, a => divider(a) - 1.08, 0.12, cWhite);
+  for (const a of [-60, 305]) sweep(paint, trackStations(a - 0.15, a + 0.15, 0.3), st => [[P.right(st.a) + 0.05, 0.016], [P.left(st.a) - 0.05, 0.016]], cWhite);
+  P.teams.forEach((_, k) => {
+    const ac = P.teamAt(k), lc = (divider(ac) - 1.2 + P.garage) / 2;              // middle of the working lane
+    for (const l of [lc - 1.45, lc + 1.55]) stripe(ac - 2.9, ac + 2.9, () => l, 0.1, cYellow);
+    for (const a of [ac - 2.9, ac + 2.8]) across(a, 0.1, lc - 1.55, lc + 1.55, cYellow);
+  });
+  stripe(456, 548.3, a => P.left2(a), 0.2, cWhite);
+
+  // pit building: each garage level at its own floor, stepping up the climb. The paddock side has the garages' rear
+  // shutters (down) under the same glazed floors.
+  const cRoof = C(0xe8eae9), cClad = C(0xc9cdd1), cSoffit = C(0x585d64), cTower = C(0x9ba2a9);
+  const H0 = 4.8, H1 = 12.8;                                     // first floor and parapet top above each garage floor
+  for (let i = 0; i < P.BAYS; i++) {
+    const a0 = P.A0 + i * P.BAY, a1 = a0 + P.BAY, f0 = frameAt(a0), f1 = frameAt(a1), y = frameAt(a0 + P.BAY / 2).p.y;
+    const back = i < 7 ? -47 : -49, front = i >= 11 && i <= 20 ? -22.7 : -25.6;
+    const u0 = 1 - i / P.BAYS, u1 = 1 - (i + 1) / P.BAYS, r0 = (5 - i % 6) / P.BAYS, r1 = r0 + 1 / P.BAYS;
+    const lo = [-2.5 / H1, H0 / H1], hi = [H0 / H1, 1];
+    trackBox(doors, a0, a1, back, P.garage, y - 2.5, y + H0, { f: WHITE, b: WHITE }, { f: [u0, u1, ...lo], b: [r0, r1, ...lo] }, f0, f1);
+    trackBox(body, a0, a1, back, P.garage, y - 2.5, y + H0, { s: cClad, e: cClad }, {}, f0, f1);
+    trackBox(glazed, a0, a1, back, front, y + H0, y + H1, { f: WHITE, b: WHITE }, { f: [u0, u1, ...hi], b: [r0, r1, ...hi] }, f0, f1);
+    trackBox(body, a0, a1, back, front, y + H0, y + H1, { t: cRoof, u: cSoffit, s: cClad, e: cClad }, {}, f0, f1);
+  }
+  const yEnd = frameAt(280).p.y;                                 // lower block at the La Source end
+  trackBox(body, P.A1, 288, -47.5, -38.2, yEnd - 2.5, yEnd + 10.4, { f: cClad, b: cClad, t: cRoof, s: cClad, e: cClad });
+  for (const [t0, t1] of [[73.2, 77.7], [122.3, 126.2], [206.7, 211.1], [249.8, 253.6]]) {   // stair towers
+    const y = frameAt((t0 + t1) / 2).p.y;
+    trackBox(body, t0, t1, -54.65, -48.9, y - 2.5, y + H1 + 2.6, { f: cTower, b: cTower, t: cRoof, s: cTower, e: cTower });
+  }
+
+  // team stands on the platform: raised deck, desk and monitors over the wall, stools, roof in team colours
+  P.teams.forEach((hex, k) => {
+    const tc = C(hex), ac = P.teamAt(k), y = frameAt(ac).p.y, kb = P.kerb(ac), wb = P.inner(ac) - 0.25;
+    const part = (d0, d1, l0, l1, h0, h1, faces, sink = stands) => trackBox(sink, ac + d0, ac + d1, l0, l1, y + h0, y + h1, faces);
+    part(-5, 5, kb - 0.1, wb, -0.3, 0.75, all(cGraph));
+    part(-5, 5, wb - 0.6, wb + 0.05, 1.42, 1.5, all(cGraph));
+    for (let j = 0; j < 8; j++) {
+      const d = -4.025 + j * 1.15;
+      part(d - 0.31, d + 0.31, wb - 0.13, wb - 0.07, 1.55, 1.95, { f: cGraph, t: cGraph, u: cGraph, s: cGraph, e: cGraph });
+      part(d - 0.31, d + 0.31, wb - 0.13, wb - 0.07, 1.55, 1.95, { b: cGraph }, screens);   // the display faces the stools
+      part(d - 0.22, d + 0.22, wb - 1.5, wb - 1.05, 0.75, 1.45, all(cSeat));
+    }
+    part(-5.2, 5.2, kb - 1.6, wb + 0.4, 3.8, 4.0, { f: cGraph, b: tc, t: tc, u: cGraph, s: tc, e: tc });
+    for (const d of [-5, 4.92]) part(d, d + 0.08, kb - 0.1, wb, 0.75, 3.8, all(tc));
+    part(-5, 5, kb - 0.16, kb - 0.08, 2.6, 3.8, all(tc));
+    for (const d of [-4.95, 0, 4.95]) part(d - 0.05, d + 0.05, kb - 0.24, kb - 0.16, 0.75, 3.8, all(cSteel), steel);
+  });
+
+  // pit exit lights at the end of the platform, facing the cars leaving
+  const lightA = 318, lightL = P.kerb(lightA) + 0.45, fl = frameAt(lightA);
+  trackBox(steel, lightA - 0.06, lightA + 0.06, lightL - 0.06, lightL + 0.06, fl.p.y + 0.2, fl.p.y + 3.5, all(cSteel));
+  trackBox(stands, lightA - 0.2, lightA - 0.06, lightL - 0.17, lightL + 0.17, fl.p.y + 2.75, fl.p.y + 3.45, all(cGraph));
+  for (const [h, hex, lit] of [[3.25, 0xff2020, 0], [2.95, 0x20ff60, 2.5]]) {
+    const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.1, 12, 8),
+      new THREE.MeshStandardMaterial({ color: 0x111111, emissive: hex, emissiveIntensity: lit }));
+    lamp.position.copy(fl.p).addScaledVector(fl.x, lightL).addScaledVector(fl.t, -0.21);
+    lamp.position.y = fl.p.y + h;
+    group.add(lamp);
+  }
+
+  const pitAsphalt = (() => {
+    const S = 256, c = document.createElement('canvas');
+    c.width = c.height = S;
+    const g = c.getContext('2d'), im = g.createImageData(S, S);
+    for (let i = 0; i < S * S * 4; i += 4) {
+      const v = Math.max(0, Math.min(255, 72 + (Math.random() - 0.5) * 30 + (Math.random() < 0.02 ? 34 : 0)));
+      im.data[i] = im.data[i + 1] = v; im.data[i + 2] = v + 3; im.data[i + 3] = 255;
+    }
+    g.putImageData(im, 0, 0);
+    const t = new THREE.CanvasTexture(c);
+    t.colorSpace = THREE.SRGBColorSpace; t.wrapS = t.wrapT = THREE.RepeatWrapping;
+    t.anisotropy = renderer.capabilities.getMaxAnisotropy();
+    return new THREE.MeshStandardMaterial({ map: t, roughness: 0.92, metalness: 0.05 });
+  })();
+  // materials stick to feature sets the scene already compiles (the glass is unlit and so cheap to compile), so the
+  // pits add no long shader compile to the first frame
+  const vc = (o = {}) => new THREE.MeshStandardMaterial({ vertexColors: true, ...o });
+  const facadeMap = pitFacadeTexture();
+  group.add(
+    asphalt.mesh(pitAsphalt, false),
+    paint.mesh(vc({ roughness: 0.55, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 }), false),
+    conc.mesh(vc({ roughness: 0.85 })),
+    steel.mesh(vc({ metalness: 0.6, roughness: 0.45 })),
+    glass.mesh(new THREE.MeshBasicMaterial({ color: 0xcfe0e8, transparent: true, opacity: 0.12, depthWrite: false,
+      side: THREE.DoubleSide }), false),
+    body.mesh(vc({ roughness: 0.6, metalness: 0.15 })),
+    doors.mesh(new THREE.MeshStandardMaterial({ map: facadeMap, roughness: 0.75, metalness: 0.1 })),
+    glazed.mesh(new THREE.MeshStandardMaterial({ map: facadeMap, roughness: 0.22, metalness: 0.45 })),
+    stands.mesh(vc({ roughness: 0.5, metalness: 0.2 })),
+    screens.mesh(new THREE.MeshStandardMaterial({ color: 0x0c1218, emissive: 0x4a7fb0, emissiveIntensity: 0.6, roughness: 0.3 }), false)
+  );
+  scene.add(group);
+}
+
+// The pit complex stands on levelled ground, 0.45 m under its pavement: { w, y } pulls the terrain towards y with
+// weight w (null: untouched); n is nearestTrack(x, z). Three zones, each laid over the last:
+//  - the pit side of the straight out to 75 m from the centreline, blending back over 20 m, but held 21-27 m clear
+//    of the run down from La Source, which passes behind the paddock and is lower at the La Source end
+//  - the pit exit's run beside that track, out to 21 m from its centreline, blending over 6 m
+//  - the pit exit inside La Source: 6 m either side of its line, blending over 12 m, clear of the track itself
+function pitPad(x, z, n) {
+  const B = PIT.padBox;
+  if (x < B[0] || x > B[1] || z < B[2] || z > B[3]) return null;
+  const S = legCoords(x, z, -260, 372), E = legCoords(x, z, 400, 700);
+  const box = (c, a0, a1, l0, l1) => Math.max(a0 - c.a, c.a - a1, l0 - c.l, c.l - l1, 0);
+  let w = (1 - smoothstep(0, 20, box(S, -232, 333, -75, -6.5))) * smoothstep(21, 27, E.d), y = S.y - 0.45;
+  const over = (wk, yk) => {
+    if (wk <= 0) return;
+    const W = w + wk - w * wk;
+    y = (y * w * (1 - wk) + yk * wk) / W; w = W;
+  };
+  over(1 - smoothstep(0, 6, box(E, 446, 662, -21, -6.5)), E.y - 0.45);
+  const H = PIT.hairpinPts;
+  let dH = Infinity, k = 0;
+  for (let j = 0; j < H.length; j++) { const d = (H[j].x - x) ** 2 + (H[j].z - z) ** 2; if (d < dH) { dH = d; k = j; } }
+  let wH = (1 - smoothstep(6, 18, Math.sqrt(dH))) * smoothstep(10.5, 14, n.d);
+  if (k === 0 || k === H.length - 1) {                    // nothing beyond either end: the other zones take over
+    const p = H[k], q = H[k ? k - 1 : 1], ax = p.x - q.x, az = p.z - q.z;
+    wH *= 1 - smoothstep(0, 4, ((x - p.x) * ax + (z - p.z) * az) / Math.hypot(ax, az));
+  }
+  over(wH, H[k].y - 0.45);
+  return w > 1e-3 ? { w, y } : null;
+}
+
+// Where the forest must not grow: the levelled pit complex, and the paddock in the V between the pit straight and
+// the run down from La Source
+function pitClear(x, z, n) {
+  const pad = pitPad(x, z, n);
+  if (pad && pad.w > 0.02) return true;
+  if ((x - PIT.centre.x) ** 2 + (z - PIT.centre.z) ** 2 > 450 * 450) return false;
+  const S = legCoords(x, z, -260, 372), E = legCoords(x, z, 400, 700);
+  return S.a > -30 && S.a < 380 && S.l < 0 && E.l < 0 && E.a < 720;
+}
+
 /* =====================================================================
    4. TERRAIN (Ardennes hills following Spa's real 105 m elevation range)
    ===================================================================== */
@@ -606,39 +1028,107 @@ function naturalHeight(x, z) {
 }
 
 const FLAT = TRACK_HALF_W + 9, BLEND = 52;
-function groundHeight(x, z) {
+// info, if given, gets info.d, the distance to the centreline (Infinity far out), and info.pad, whether the pit
+// complex levels this spot
+function groundHeight(x, z, info = null) {
+  if (info) { info.pad = false; info.d = Infinity; }
   const nat = naturalHeight(x, z);
   if (Math.hypot(x, z) > TRACK_R + 90) return nat;
   const n = nearestTrack(x, z);
-  if (n.d >= FLAT + BLEND) return nat;
-  return lerp(n.y - 0.35, nat, smoothstep(FLAT, FLAT + BLEND, n.d));
+  if (info) info.d = n.d;
+  const h = n.d >= FLAT + BLEND ? nat : lerp(n.y - 0.35, nat, smoothstep(FLAT, FLAT + BLEND, n.d));
+  const pad = pitPad(x, z, n);   // the pit complex stands on levelled ground
+  if (!pad) return h;
+  if (info) info.pad = true;
+  return lerp(h, pad.y, pad.w);
 }
 
+// A 7.4 m grid, with a 1.5 m patch wherever the pit complex levels the ground, so the ground follows its pavement
+// edges instead of cutting through them. The patch's border follows the coarse grid's edges, so no cracks open.
 function createTerrain() {
-  const SIZE = 3400, SEG = 460;
+  const SIZE = 3400, SEG = 460, CELL = SIZE / SEG, F = 5, R = SEG + 1;
   const geo = new THREE.PlaneGeometry(SIZE, SIZE, SEG, SEG).rotateX(-Math.PI / 2);
   const pos = geo.attributes.position;
-  const colors = new Float32Array(pos.count * 3);
+  const colors = new Float32Array(pos.count * 3), padded = new Uint8Array(pos.count), info = {};
   const cA = new THREE.Color(0x3f6e2a), cB = new THREE.Color(0x6a8f37), cMown = new THREE.Color(0x5c9a3a),
         cRock = new THREE.Color(0x6d6450), c = new THREE.Color();
-  for (let i = 0; i < pos.count; i++) {
-    const x = pos.getX(i), z = pos.getZ(i);
-    const y = groundHeight(x, z);
-    pos.setY(i, y);
+  const tint = (x, z, y, d) => {   // d: distance to the centreline
     const noise = 0.5 + 0.5 * Math.sin(x * 0.035 + Math.cos(z * 0.03) * 2.0) * Math.cos(z * 0.025);
     c.copy(cA).lerp(cB, noise);
-    if (Math.hypot(x, z) < TRACK_R + 90) {
-      const d = nearestTrack(x, z).d;
-      if (d < FLAT + 12) c.lerp(cMown, 1 - smoothstep(FLAT - 2, FLAT + 10, d));
-    }
-    c.lerp(cRock, smoothstep(95, 175, y) * 0.55);
+    if (d < FLAT + 12) c.lerp(cMown, 1 - smoothstep(FLAT - 2, FLAT + 10, d));
+    return c.lerp(cRock, smoothstep(95, 175, y) * 0.55);
+  };
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i), z = pos.getZ(i);
+    const y = groundHeight(x, z, info);
+    pos.setY(i, y);
+    padded[i] = info.pad ? 1 : 0;
+    tint(x, z, y, info.d);
     colors.set([c.r, c.g, c.b], i * 3);
   }
   geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
   geo.computeVertexNormals();
-  const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.96, map: grassTexture(SIZE / 4) }));
-  mesh.receiveShadow = true;
-  return mesh;
+
+  // cells (ix, iy) touching levelled ground leave the coarse grid for the fine patch
+  const fine = new Uint8Array(SEG * SEG);
+  const isFine = (ix, iy) => ix >= 0 && iy >= 0 && ix < SEG && iy < SEG && fine[ix + SEG * iy] === 1;
+  for (let iy = 0; iy < SEG; iy++) {
+    for (let ix = 0; ix < SEG; ix++) {
+      const v = ix + R * iy;
+      fine[ix + SEG * iy] = padded[v] | padded[v + 1] | padded[v + R] | padded[v + R + 1];
+    }
+  }
+  const coarse = geo.index.array, keep = [];
+  for (let k = 0; k < SEG * SEG; k++) if (!fine[k]) for (let j = 6 * k; j < 6 * k + 6; j++) keep.push(coarse[j]);
+  geo.setIndex(keep);
+
+  // fine vertices on global fine-grid coordinates (gx, gy); on a border with the coarse grid they lie on its edge
+  const fpos = [], fcol = [], fuv = [], fidx = [], seen = new Map(), Y = (ix, iy) => pos.getY(ix + R * iy);
+  const vert = (gx, gy) => {
+    const key = gx * (SEG * F + 1) + gy;
+    let i = seen.get(key);
+    if (i !== undefined) return i;
+    const x = gx * CELL / F - SIZE / 2, z = gy * CELL / F - SIZE / 2, ex = gx % F === 0, ey = gy % F === 0;
+    const cx = Math.floor(gx / F), cy = Math.floor(gy / F);
+    let y = groundHeight(x, z, info);                    // also fills info.d for the colour
+    if (ex && ey) y = Y(cx, cy);
+    else if (ex && !(isFine(cx - 1, cy) && isFine(cx, cy))) y = lerp(Y(cx, cy), Y(cx, cy + 1), (gy % F) / F);
+    else if (ey && !(isFine(cx, cy - 1) && isFine(cx, cy))) y = lerp(Y(cx, cy), Y(cx + 1, cy), (gx % F) / F);
+    i = fpos.length / 3;
+    fpos.push(x, y, z);
+    tint(x, z, y, info.d);
+    fcol.push(c.r, c.g, c.b);
+    fuv.push(gx / (SEG * F), 1 - gy / (SEG * F));
+    seen.set(key, i);
+    return i;
+  };
+  for (let iy = 0; iy < SEG; iy++) {
+    for (let ix = 0; ix < SEG; ix++) {
+      if (!fine[ix + SEG * iy]) continue;
+      for (let v = 0; v < F; v++) {
+        for (let u = 0; u < F; u++) {
+          const gx = ix * F + u, gy = iy * F + v;
+          const a = vert(gx, gy), b = vert(gx, gy + 1), cc = vert(gx + 1, gy + 1), d = vert(gx + 1, gy);
+          fidx.push(a, b, d, b, cc, d);
+        }
+      }
+    }
+  }
+  const fgeo = new THREE.BufferGeometry();
+  fgeo.setAttribute('position', new THREE.Float32BufferAttribute(fpos, 3));
+  fgeo.setAttribute('color', new THREE.Float32BufferAttribute(fcol, 3));
+  fgeo.setAttribute('uv', new THREE.Float32BufferAttribute(fuv, 2));
+  fgeo.setIndex(fidx);
+  fgeo.computeVertexNormals();
+
+  const material = new THREE.MeshStandardMaterial({ vertexColors: true, roughness: 0.96, map: grassTexture(SIZE / 4) });
+  const group = new THREE.Group();
+  for (const g of [geo, fgeo]) {
+    const mesh = new THREE.Mesh(g, material);
+    mesh.receiveShadow = true;
+    group.add(mesh);
+  }
+  return group;
 }
 scene.add(createTerrain());
 
@@ -800,7 +1290,10 @@ function createForest(count = 7500) {
     // patchy Ardennes forest density
     const dens = 0.5 + 0.5 * Math.sin(x * 0.011 + 1.3) * Math.cos(z * 0.013 - 0.4);
     if (rand() > dens + 0.25) continue;
-    if (Math.hypot(x, z) < TRACK_R + 90 && nearestTrack(x, z).d < TRACK_HALF_W + 14) continue;
+    if (Math.hypot(x, z) < TRACK_R + 90) {
+      const n = nearestTrack(x, z);
+      if (n.d < TRACK_HALF_W + 14 || pitClear(x, z, n)) continue;
+    }
     if (standSpots.some(s => Math.hypot(s.x - x, s.z - z) < 38)) continue;
     const s = 0.75 + rand() * 0.95;
     pos.set(x, groundHeight(x, z) - 0.2, z);
